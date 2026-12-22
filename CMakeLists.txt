@@ -42,7 +42,8 @@ target_compile_options(beemu_core PRIVATE -Wall -Wextra)
 target_link_libraries(beemu_core PUBLIC softfloat)
 
 enable_language(OBJC)
-add_executable(beemu main.c platform/platform_sdl3.c platform/png.c platform/vmstore.c platform/launcher_mac.m)
+add_executable(beemu main.c platform/platform_sdl3.c platform/png.c platform/vmstore.c platform/keys.c
+               platform/control.c platform/launcher_mac.m)
 set_source_files_properties(platform/launcher_mac.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wall;-Wextra")
 target_include_directories(beemu PRIVATE platform)
 target_link_libraries(beemu PRIVATE beemu_core SDL3::SDL3 objc "-framework Foundation" "-framework Cocoa")
@@ -90,6 +91,12 @@ add_executable(test_vmstore tests/test_vmstore.c platform/vmstore.c)
 target_include_directories(test_vmstore PRIVATE platform)
 target_compile_options(test_vmstore PRIVATE -Wall -Wextra)
 add_test(NAME vmstore COMMAND test_vmstore)
+
+# Control port: protocol over a real loopback socket, against a fake machine.
+add_executable(test_control tests/test_control.c platform/control.c platform/keys.c platform/png.c)
+target_include_directories(test_control PRIVATE platform)
+target_compile_options(test_control PRIVATE -Wall -Wextra)
+add_test(NAME control COMMAND test_control)
 
 # System tests: self-checking guest programs assembled with nasm (brew install nasm).
 find_program(NASM nasm)

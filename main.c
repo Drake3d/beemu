@@ -8,6 +8,7 @@
 //                                          go to a RAM overlay and are discarded on exit)
 //     --bios FILE --vgabios FILE --ram MB
 //     --headless SECONDS [--screenshot FILE.png] [--script FILE]   (see script_event below)
+//     --control PORT     live remote control on 127.0.0.1:PORT (platform/control.c), window or headless
 //     --vm NAME          start a saved machine (other options given too override its settings)
 //     --save-vm NAME     save the machine the other options describe under NAME, then exit
 //     --list-vms         list the saved machines;  --menu  show the machine launcher window
@@ -27,6 +28,8 @@
 #include "sound.h"
 #include "vmstore.h"
 #include "launcher.h"
+#include "keys.h"
+#include "control.h"
 #ifdef BEEMU_HAVE_SLIRP
 #include "net_slirp.h"
 #endif
@@ -106,29 +109,6 @@ static void sound_out(void *opaque, const int16_t *frames, int n)
 }
 typedef struct { double t; char what[16]; char arg[1024]; } script_ev_t;
 
-static int hid_for_char(char ch, bool *shift)
-{
-    static const char *row1 = "1234567890";
-    static const char *sh1 = "!@#$%^&*()";
-    *shift = false;
-    if (ch >= 'a' && ch <= 'z') return 0x04 + (ch - 'a');
-    if (ch >= 'A' && ch <= 'Z') { *shift = true; return 0x04 + (ch - 'A'); }
-    for (int i = 0; i < 10; i++) {
-        if (ch == row1[i]) return 0x1E + i;
-        if (ch == sh1[i]) { *shift = true; return 0x1E + i; }
-    }
-    static const struct { char c, s; int hid; } P[] = {
-        { ' ', 0, 0x2C }, { '\n', 0, 0x28 }, { '-', '_', 0x2D }, { '=', '+', 0x2E }, { '[', '{', 0x2F },
-        { ']', '}', 0x30 }, { '\\', '|', 0x31 }, { ';', ':', 0x33 }, { '\'', '"', 0x34 }, { '`', '~', 0x35 },
-        { ',', '<', 0x36 }, { '.', '>', 0x37 }, { '/', '?', 0x38 },
-    };
-    for (unsigned i = 0; i < sizeof P / sizeof P[0]; i++) {
-        if (ch == P[i].c) return P[i].hid;
-        if (P[i].s && ch == P[i].s) { *shift = true; return P[i].hid; }
-    }
-    return -1;
-}
-
 // Run the machine for `secs`, pressing and releasing so keys see real time pass.
 static bool run_for(machine_t *m, double secs)
 {
@@ -162,7 +142,7 @@ static void script_event(machine_t *m, const script_ev_t *e, uint8_t *buttons)
                 c = p[1] == 'n' ? '\n' : p[1] == 't' ? '\t' : p[1];
                 p++;
             }
-            int hid = c == '\t' ? 0x2B : hid_for_char(c, &sh);
+            int hid = key_hid_for_char(c, &sh);
             if (hid >= 0) tap(m, hid, sh);
         }
     } else if (!strcmp(e->what, "mouse")) {
@@ -207,6 +187,7 @@ static void script_event(machine_t *m, const script_ev_t *e, uint8_t *buttons)
         int w, h;
         const uint32_t *fb = machine_frame(m, &w, &h);
         if (!fb || !png_write_xrgb(e->arg, fb, w, h)) fprintf(stderr, "beemu: cannot write %s\n", e->arg);
+        machine_frame_invalidate(m);                        // the window's next frame redraws every row
     } else {
         fprintf(stderr, "beemu: unknown script event '%s'\n", e->what);
     }
@@ -235,7 +216,28 @@ static int load_script(const char *path, script_ev_t *ev, int max)
     return n;
 }
 
+/* ---- control port: the machine as control.c sees it (called on the emulation thread) ---- */
+typedef struct { machine_t *m; const uint8_t *window_buttons; } ctl_ctx_t;
+
+static void ctl_key(void *o, int hid, bool down) { machine_key(((ctl_ctx_t *)o)->m, hid, down); }
+static void ctl_mouse(void *o, int dx, int dy, uint8_t b)
+{
+    ctl_ctx_t *x = o;
+    machine_mouse(x->m, dx, dy, (uint8_t)(b | *x->window_buttons));
+}
+static const uint32_t *ctl_frame(void *o, int *w, int *h)
+{
+    machine_t *m = ((ctl_ctx_t *)o)->m;
+    const uint32_t *fb = machine_frame(m, w, h);
+    machine_frame_invalidate(m);    // this call consumed the changed-rows range: the window redraws all
+    return fb;
+}
+static bool ctl_cursor(void *o, int *x, int *y) { return machine_cursor_pos(((ctl_ctx_t *)o)->m, x, y); }
+static const char *ctl_card(void *o) { return machine_display_card(((ctl_ctx_t *)o)->m) ? "g400" : "vga"; }
+
 /* ---- saved machines ---- */
+static int g_control_port;           // --control, or the saved machine's control_port (0 = off)
+
 static void apply_vm(const vm_config_t *vm, machine_config_t *cfg)
 {
     for (int i = 0; i < 4; i++) cfg->drives[i].path = NULL, cfg->drives[i].cdrom = false;
@@ -251,6 +253,7 @@ static void apply_vm(const vm_config_t *vm, machine_config_t *cfg)
     cfg->nic_model = vm->nic == VM_NIC_RTL8139 ? MACHINE_NIC_RTL8139 : vm->nic == VM_NIC_NE2K ? MACHINE_NIC_NE2K
                                                                                              : MACHINE_NIC_BOTH;
     cfg->drives_writable = vm->writable;
+    if (vm->control_port) g_control_port = vm->control_port;   // a --control given with --menu stays
 }
 
 static void vm_from_cfg(const machine_config_t *cfg, const char *name, vm_config_t *vm)
@@ -268,6 +271,7 @@ static void vm_from_cfg(const machine_config_t *cfg, const char *name, vm_config
     vm->nic = cfg->no_nic ? VM_NIC_NONE : cfg->nic_model == MACHINE_NIC_RTL8139 ? VM_NIC_RTL8139
             : cfg->nic_model == MACHINE_NIC_NE2K ? VM_NIC_NE2K : VM_NIC_BOTH;
     vm->writable = cfg->drives_writable;
+    vm->control_port = g_control_port;
 }
 
 static void read_line(const char *path, char *buf, size_t len)
@@ -314,6 +318,7 @@ static void usage(void)
                     "             [--nic both|rtl8139|ne2k|none] [--video std|g400] [--sound es1370|sb16|none] [--wav FILE.wav]\n"
                     "             [--net user|none] [--mac 52:54:00:12:34:56]\n"
                     "             [--hostfwd [tcp|udp:]HOSTPORT:GUESTPORT]...\n"
+                    "             [--script FILE] [--control PORT]\n"
                     "             [--vm NAME] [--save-vm NAME] [--list-vms] [--menu]\n");
 }
 
@@ -352,6 +357,13 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--headless") && v) { headless = atof(v); i++; }
         else if (!strcmp(a, "--screenshot") && v) { screenshot = v; i++; }
         else if (!strcmp(a, "--script") && v)   { script = v; i++; }
+        else if (!strcmp(a, "--control") && v) {
+            char *end;
+            long port = strtol(v, &end, 10);
+            if (*end || port < 0 || port > 65535) { fprintf(stderr, "beemu: --control takes a TCP port (0 = off)\n"); return 2; }
+            g_control_port = (int)port;
+            i++;
+        }
         else if (!strncmp(a, "--hd", 4) && a[4] >= 'a' && a[4] <= 'd' && !a[5] && v) {
             cfg.drives[a[4] - 'a'].path = v; cfg.drives[a[4] - 'a'].cdrom = false; i++;
         }
@@ -415,6 +427,7 @@ int main(int argc, char **argv)
                    x->hda[0] && x->cdrom[0] ? " + " : "", x->cdrom[0] ? "CD " : "", x->cdrom, x->boot_cd ? "cd" : "disk",
                    x->ram_mb, x->cpus, x->cpus == 1 ? "" : "s", vid[x->video], snd[x->sound], nic[x->nic],
                    x->writable ? ", writable" : "");
+            if (x->control_port) printf("    control port %d\n", x->control_port);
         }
         return 0;
     }
@@ -510,6 +523,22 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    control_t *ctl = NULL;
+    uint8_t window_buttons = 0;             // mouse buttons held in the window (or by --script)
+    ctl_ctx_t ctl_ctx = { m, &window_buttons };
+    control_target_t ctl_target = { &ctl_ctx, ctl_key, ctl_mouse, ctl_frame, ctl_cursor, ctl_card };
+    if (g_control_port) {
+        ctl = control_create(g_control_port, err, sizeof err);
+        if (!ctl) {
+            fprintf(stderr, "beemu: %s\n", err);
+            if (app) platform_error("beemu: control port", err);
+            machine_destroy(m);
+            if (net) net->destroy(net);
+            return 1;
+        }
+        fprintf(stderr, "beemu: control port listening on 127.0.0.1:%d\n", control_port(ctl));
+    }
+
     int rc = 0;
     platform_boost_thread();
     if (headless > 0) {
@@ -518,7 +547,7 @@ int main(int argc, char **argv)
         if (n_ev < 0) { machine_destroy(m); if (net) net->destroy(net); return 1; }
         // Events run in order at their times; the guest keeps running in between.
         uint64_t t0 = clock_host_ns();
-        uint8_t buttons = 0;
+        uint8_t *buttons = &window_buttons;
         int next = 0;
         // BEEMU_HEADLESS_FRAMES=1: render a frame every 1/60 s as the window would (no SDL), to
         // measure what frame conversion costs the guest; with BEEMU_FULL_FRAMES, whole frames.
@@ -527,7 +556,9 @@ int main(int argc, char **argv)
         for (;;) {
             double now = (double)(clock_host_ns() - t0) / 1e9;
             if (now >= headless) break;
-            while (next < n_ev && ev[next].t <= now) script_event(m, &ev[next++], &buttons);
+            while (next < n_ev && ev[next].t <= now) script_event(m, &ev[next++], buttons);
+            uint64_t ctl_due = ctl ? control_poll(ctl, &ctl_target, clock_host_ns()) : UINT64_MAX;
+            if (g_script_quit || (ctl && control_quit_requested(ctl))) break;
             if (hframes && clock_host_ns() >= next_hframe) {
                 int fw, fh, fy0, fy1;
                 if (hfull) machine_frame_invalidate(m);
@@ -538,6 +569,10 @@ int main(int argc, char **argv)
             }
             double until = next < n_ev && ev[next].t < headless ? ev[next].t : headless;
             double slice = until - now > 0.02 ? 0.02 : (until - now > 0 ? until - now : 0.001);
+            if (ctl_due != UINT64_MAX) {
+                double to_ctl = (double)(int64_t)(ctl_due - clock_host_ns()) / 1e9;
+                if (to_ctl < slice) slice = to_ctl > 0.0005 ? to_ctl : 0.0005;
+            }
             if (hframes) {
                 double to_frame = (double)(int64_t)(next_hframe - clock_host_ns()) / 1e9;
                 if (to_frame < slice) slice = to_frame > 0.0005 ? to_frame : 0.0005;
@@ -591,7 +626,7 @@ int main(int argc, char **argv)
         snprintf(title, sizeof title, vm.name[0] ? "beemu: %s" : "beemu", vm.name);
         if (!platform_init(title, 1280, 800)) { machine_destroy(m); return 1; }
         bool running = true;
-        uint8_t buttons = 0;
+        uint8_t *buttons = &window_buttons;
         uint64_t next_frame = clock_host_ns() + 16666667;
         static script_ev_t ev[512];                       // --script works in the window too
         int n_ev = script ? load_script(script, ev, 512) : 0, next_ev = 0;
@@ -602,15 +637,16 @@ int main(int argc, char **argv)
         uint64_t render_ns = 0, present_ns = 0, frames = 0, presents = 0, rows = 0, slow_presents = 0, slow_present_max = 0;
         while (running) {
             plat_event e;
+            uint8_t ctl_held = ctl ? control_buttons(ctl) : 0;
             while (platform_poll_event(&e)) {
                 switch (e.type) {
                 case PLAT_EVENT_QUIT: running = false; break;
                 case PLAT_EVENT_KEY: machine_key(m, e.scancode, e.down); break;   // SDL scancodes are HID usages
-                case PLAT_EVENT_MOUSE_MOVE: machine_mouse(m, e.dx, e.dy, buttons); break;
+                case PLAT_EVENT_MOUSE_MOVE: machine_mouse(m, e.dx, e.dy, (uint8_t)(*buttons | ctl_held)); break;
                 case PLAT_EVENT_MOUSE_BUTTON: {
                     uint8_t bit = e.button == 1 ? 1 : e.button == 3 ? 2 : e.button == 2 ? 4 : 0;
-                    buttons = e.down ? (uint8_t)(buttons | bit) : (uint8_t)(buttons & ~bit);
-                    machine_mouse(m, 0, 0, buttons);
+                    *buttons = e.down ? (uint8_t)(*buttons | bit) : (uint8_t)(*buttons & ~bit);
+                    machine_mouse(m, 0, 0, (uint8_t)(*buttons | ctl_held));
                     break;
                 }
                 default: break;
@@ -621,11 +657,17 @@ int main(int argc, char **argv)
             // (A blocking vsync present left the emulated CPU idle ~30% of the time, more on
             // 120 Hz displays.)
             while (next_ev < n_ev && ev[next_ev].t <= (double)(clock_host_ns() - script_t0) / 1e9)
-                script_event(m, &ev[next_ev++], &buttons);
+                script_event(m, &ev[next_ev++], buttons);
             if (g_script_quit) running = false;
+            // Control commands run here, between slices; a pending input step can end a slice early
+            // (the frame is still presented on time: the next slice runs up to the same deadline).
+            uint64_t ctl_due = ctl ? control_poll(ctl, &ctl_target, clock_host_ns()) : UINT64_MAX;
+            if (ctl && control_quit_requested(ctl)) running = false;
             uint64_t now = clock_host_ns();
             if (now + 1000000 > next_frame) next_frame = now + 1000000;   // fell behind: run at least 1 ms
-            if (!machine_run(m, next_frame - now)) running = false;
+            uint64_t until = ctl_due < next_frame ? (ctl_due > now + 500000 ? ctl_due : now + 500000) : next_frame;
+            if (!machine_run(m, until - now)) running = false;
+            if (until < next_frame) continue;                 // not time for a frame yet
             next_frame += 16666667;
             uint64_t t0 = stats ? clock_host_ns() : 0;
             int y0, y1;
@@ -659,6 +701,7 @@ int main(int argc, char **argv)
         if (app) platform_error("The guest stopped", why);
         rc = 1;
     }
+    control_destroy(ctl);                   // after the loop: a "quit" reply has been handed to its client
     machine_destroy(m);
     if (g_wav) { wav_header(g_wav, g_wav_frames); fclose(g_wav); g_wav = NULL; }
     if (net) net->destroy(net);

@@ -53,6 +53,15 @@ int main(void)
     CHECK(vm_parse("name = y\ncpus = 0\r\n", &b) && b.cpus == 1, "cpus min, CRLF");
     CHECK(!vm_parse("cpus = 2\n", &b), "no name");
 
+    // Control port: written only when set, kept, and dropped when out of range.
+    vm_defaults(&a);
+    vm_format(&a, text, sizeof text);
+    CHECK(!strstr(text, "control_port") && a.control_port == 0, "no control port by default");
+    a.control_port = 5555;
+    vm_format(&a, text, sizeof text);
+    CHECK(strstr(text, "control_port = 5555\n") && vm_parse(text, &b) && b.control_port == 5555, "control port round trip");
+    CHECK(vm_parse("name = z\ncontrol_port = 70000\n", &b) && b.control_port == 0, "control port out of range");
+
     // Directory operations.
     char dir[] = "/tmp/beemu_vmstore_XXXXXX";
     CHECK(mkdtemp(dir) != NULL, "mkdtemp");

@@ -878,6 +878,13 @@ const uint32_t *machine_frame_rows(machine_t *m, int *w, int *h, int *y0, int *y
     return fb;
 }
 
+int machine_display_card(machine_t *m) { return m->have_g400 && g400_active(&m->g400) ? 1 : 0; }
+
+bool machine_cursor_pos(machine_t *m, int *x, int *y)
+{
+    return m->have_g400 && g400_cursor_pos(&m->g400, x, y);
+}
+
 const uint32_t *machine_frame(machine_t *m, int *w, int *h)
 {
     int y0, y1;
