@@ -658,6 +658,13 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
   MMX/FXSR/SSE/APIC/MTRR/SEP in `system.c` as each is implemented.
 
 ## Next steps (in order)
+0. **Sound needs work (reported by the user 2026-12-22, not investigated yet).** The startup sound is
+   very skippy, like static, on both R5 and Dano. Known so far (see "Sound", choppy sound): at boot BeOS's mixer misses its
+   deadlines, which leaves 46 ms gaps on the ES1370, and the host queue can run dry; whether that
+   explains the static is not known. Start by recording a boot with `--wav` and comparing it with what
+   the window plays (`BEEMU_STATS=1` prints dry-outs, padding and drops): noise in the WAV means the
+   guest or card side, a clean WAV means the SDL side. Both saved machines have 4 CPUs on one host
+   thread, the G400 and the ES1370, so also try 1 CPU. Not known yet: whether MediaPlayer music does it too.
 1. No app tested so far hits an emulator bug (list under Status). Next candidates for speed: the
    common x87 forms are ARM64 code now (see "x87 speed"; the teapot no longer gains from x87 work);
    the guest register cache was tried and is slower as built (see "Guest register cache": it would
