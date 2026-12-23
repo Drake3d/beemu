@@ -20,6 +20,7 @@ typedef struct {
     int  cpus;               // 1 .. 8
     int  video, sound, nic;  // VM_VIDEO_*, VM_SOUND_*, VM_NIC_*
     bool writable;           // keep guest writes in the disk image
+    int  control_port;       // live remote control on 127.0.0.1 (--control), 0 = off
 } vm_config_t;
 
 #define VM_MAX 64

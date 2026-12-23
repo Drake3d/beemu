@@ -485,6 +485,12 @@ static bool cursor_state(const g400_t *g, int *px, int *py, uint64_t *key)
     return true;
 }
 
+bool g400_cursor_pos(const g400_t *g, int *x, int *y)
+{
+    uint64_t key;
+    return g400_active(g) && cursor_state(g, x, y, &key);
+}
+
 static void draw_cursor(g400_t *g, int w, int h)
 {
     int mode = g->x[X_CURCTRL] & 3;

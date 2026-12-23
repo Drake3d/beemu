@@ -61,15 +61,18 @@ All compatibility work lives in the emulator, which emulates hardware BeOS alrea
 - `main.c`            frontend: options (`--hda..--hdd`, `--cdrom`, `--boot c|d`, `--writable`, firmware,
                       `--ram`, `--nic`, `--net`, `--mac`, `--hostfwd`, `--video`, `--sound es1370|sb16|none`,
                       `--wav FILE`, `--cpus 1-8`, `--vm`/`--save-vm`/`--list-vms`/`--menu`), SDL loop + audio,
-                      `--headless`/`--screenshot`/`--script`
+                      `--headless`/`--screenshot`/`--script`, `--control PORT`
 - `core/dev/apic.h,c` local APICs (one per CPU) + I/O APIC, only when `--cpus` > 1 (see "SMP")
-- `platform/`         SDL3 backend; `png.c` screenshot writer (no SDL); `net_slirp.c` user-mode
+- `platform/`         SDL3 backend; `png.c` screenshot writer (no SDL); `control.c` live remote control
+                      port and `keys.c` key names / characters -> HID (plain C, see "Remote control"); `net_slirp.c` user-mode
                       networking through Homebrew's libslirp (optional at build time); `vmstore.c` saved
                       machines (plain C); `launcher_mac.m` the launcher window (AppKit, ARC, no nib)
 - `tests/`            `test_decode`, `test_mem`, `test_jit`, `test_flags`; `test_sys` (guest programs in
                       `tests/asm/*.asm`, nasm); `test_alu` + `ref_alu_x86` and `test_flags_x86` (Rosetta);
+                      `test_control` (control port over loopback against a fake machine);
                       `test_devices` (fake clock; includes RTL8139 TX/RX/EEPROM/ring wrap, NE2000 PROM/TX/RX/ring wrap, G400 fills/blit/status/ROM overlap, APIC); `test_bios` (SeaBIOS end to end, also with 2/4/8 CPUs); `test_vmstore`
 - `bios/`             optional local firmware: `bios.bin`, `vgabios-stdvga.bin` (looked up before Homebrew's)
+- `tools/beemu_ctl.py` control port client (command line and Python module)
 - `tools/bfs_read.py` read-only BeFS reader: list a directory or copy a file out of a raw image
                       (how the stock drivers were pulled out for disassembly)
 - `tools/make_app.py` builds `beemu.app` (`cmake --build build --target app`): copies SDL3.framework and
@@ -91,7 +94,8 @@ In the app (detected by running from `*.app/Contents/MacOS`): firmware comes fro
 first; with no disk arguments and no `--headless` it shows the machine launcher (also `--menu` anywhere),
 and reports fatal errors in an alert. Finder's `-psn_` argument is ignored.
 Saved machines (2026-11-05): one `NAME.beemuvm` text file each (`name`, `hda`, `cdrom`, `boot disk|cd`, `ram`,
-`cpus`, `video vesa|g400`, `sound es1370|sb16|none`, `nic both|rtl8139|ne2k|none`, `keep_disk_changes`) in
+`cpus`, `video vesa|g400`, `sound es1370|sb16|none`, `nic both|rtl8139|ne2k|none`, `keep_disk_changes`, and
+`control_port` only when set; the launcher keeps it through edits but has no field for it) in
 ~/Library/Application Support/beemu/VMs (`BEEMU_VM_DIR` overrides; tests use it). The launcher selects the
 machine started last (`last-vm`); the old `last-disk` + `video` files become a machine called "BeOS" the
 first time the list is empty. `--save-vm` stores absolute paths. `platform_ui_init()` (SDL_Init video)
@@ -255,6 +259,38 @@ about 0.1 s per character, so later events must leave room), `<sec> mouse <dx> <
 accelerated by BeOS), `<sec> moveto <x> <y>` (absolute screen pixels, within ~2 px: corner, then 1-count
 packets at the measured ~1.92 px each), `<sec> click [left|right|middle]`, `<sec> shot <file.png>`.
 Events run in order, so one that starts late delays the rest.
+
+**Remote control (2026-12-21).** `--control PORT` (or `control_port` in a saved machine) opens a line
+protocol on 127.0.0.1 only (protocol in `platform/control.c`'s header and README.md): status, screenshot,
+key (names, `+` chords, tap/down/up), type, mouse, button, click, moveto, pointer, quit. Threads: a
+listener thread plus one thread per client (max 8) only read lines and queue them; the emulation thread
+runs them in `control_poll()` between `machine_run()` slices (window and headless loops; a pending step
+shortens the slice), through a `control_target_t` of callbacks (main.c wraps machine_key/machine_mouse/
+machine_frame, the same calls the SDL loop and `--script` make; test_control uses fakes). Input is
+expanded into timed steps (the `--script` timings: tap = down, 50 ms, up, 50 ms; Shift 20 ms ahead), so
+the window keeps presenting while a long `type` runs; the reply goes out after the last step. Buttons
+held by the port are ORed with the window's. A screenshot (and `--script`'s `shot`) calls
+`machine_frame_invalidate` afterwards, because `machine_frame` consumes the changed-rows range the
+window loop needs. `quit` ends the loop like closing the window; `disk_close` now fsyncs writable images.
+`--headless inf` runs until `quit`. `BEEMU_TRACE_CONTROL=1` logs commands, replies, moveto steps.
+- moveto: on the G400, `machine_cursor_pos` reads the DAC cursor position (CURPOS - 64 = the cursor
+  image's top-left). The image is placed at pointer - hot spot, so the first moveto pushes into the
+  corner (pointer at 0,0: image at minus the hot spot) and keeps the hot spot; later movetos run a
+  closed loop straight from where the pointer is (both axes, packet = distance / last measured px per
+  count, wait until the cursor moved and was quiet 20 ms, or 150 ms; done when on target, within 1 px
+  after it stepped over the target 3 times, 4 packets in a row with no movement (edge), or 80 packets).
+  The corner trip on every move used to sweep the pointer across open menus and close submenus.
+  Dano accelerates much less than R5 (~2.9 px per count at 28 counts; R5 ~25), which made the R5 model
+  alone take ~30 packets per move; with the measured gain a cross-screen move takes ~0.65 s. Hot spot
+  caveat: it's the corner cursor's (the hand); over a text view (I-beam) the pointer lands a few px off.
+- VESA has no hardware cursor (BeOS draws it in the framebuffer), so moveto is open loop there
+  (corner, then 1-count packets at 1.92 px: "approx"; Dano moves ~1.96 px per count, ~20 px off at
+  x = 963). Finding the pointer by diffing frames could close that loop if ever needed.
+- Checked on Dano (images/dano.raw, writes discarded, `--video g400`, SDL dummy driver, 2026-12-21):
+  status/screenshot at the desktop, moveto 963 12 lands on the pixel (fingertip checked in the PNG),
+  click opens the Be menu, moveto through Applications to Terminal + click opens a Terminal, `type`
+  runs `uname -a` there, `key alt+w` closes it, `quit` exits 0. Headless VESA: approx moveto + click
+  opens the Be menu. Not yet checked in a visible Metal window.
 
 **Apps checked (R5, headless, 2026-10-25).** A reliable launch path is keyboard-only: Enter (dismiss the
 network alert) at ~64 s, click the desktop, type `BeOS` + Alt+O, `apps` + Alt+O, `Terminal` + Alt+O, then
@@ -546,7 +582,7 @@ from the VGA ROM BAR (VBE detected through the Bochs dispi registers), text mode
 ATA controller probing, PS/2 keyboard init, then "No bootable device" (no disks yet). From reset to that
 point takes about 0.1 s of host time. Keyboard input reaches SeaBIOS (ESC opens its boot menu).
 
-Done and passing on the Mac (11 ctest suites, also clean under strict ASan + UBSan): IDE/ATAPI (`test_sys` "ide":
+Done and passing on the Mac (12 ctest suites, also clean under strict ASan + UBSan): IDE/ATAPI (`test_sys` "ide":
 43 in-guest checks covering IDENTIFY, PIO read/write, READ MULTIPLE, LBA48, errors, bus-master DMA,
 ATAPI INQUIRY/READ CAPACITY/READ(10)/REQUEST SENSE, ATAPI DMA; the image file must stay untouched),
 SDL3 window, CPU state,
@@ -622,6 +658,13 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
   MMX/FXSR/SSE/APIC/MTRR/SEP in `system.c` as each is implemented.
 
 ## Next steps (in order)
+0. **Sound needs work (reported by the user 2026-12-22, not investigated yet).** The startup sound is
+   very skippy, like static, on both R5 and Dano. Known so far (see "Sound", choppy sound): at boot BeOS's mixer misses its
+   deadlines, which leaves 46 ms gaps on the ES1370, and the host queue can run dry; whether that
+   explains the static is not known. Start by recording a boot with `--wav` and comparing it with what
+   the window plays (`BEEMU_STATS=1` prints dry-outs, padding and drops): noise in the WAV means the
+   guest or card side, a clean WAV means the SDL side. Both saved machines have 4 CPUs on one host
+   thread, the G400 and the ES1370, so also try 1 CPU. Not known yet: whether MediaPlayer music does it too.
 1. No app tested so far hits an emulator bug (list under Status). Next candidates for speed: the
    common x87 forms are ARM64 code now (see "x87 speed"; the teapot no longer gains from x87 work);
    the guest register cache was tried and is slower as built (see "Guest register cache": it would

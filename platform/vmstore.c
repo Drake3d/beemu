@@ -62,6 +62,10 @@ size_t vm_format(const vm_config_t *vm, char *buf, size_t len)
                      vm->name, vm->hda, vm->cdrom, vm->boot_cd ? "cd" : "disk", vm->ram_mb, vm->cpus,
                      VIDEO[vm->video & 1], SOUND[vm->sound >= 0 && vm->sound < 3 ? vm->sound : 0],
                      NIC[vm->nic >= 0 && vm->nic < 4 ? vm->nic : 0], vm->writable ? "yes" : "no");
+    if (n >= 0 && vm->control_port > 0 && (size_t)n < len) {
+        int k = snprintf(buf + n, len - (size_t)n, "control_port = %d\n", vm->control_port);
+        n = k < 0 ? -1 : n + k;
+    }
     return n < 0 ? 0 : (size_t)n;
 }
 
@@ -103,11 +107,13 @@ bool vm_parse(const char *text, vm_config_t *out)
         else if (!strcmp(key, "sound")) out->sound = lookup(val, SOUND, 3, VM_SOUND_ES1370);
         else if (!strcmp(key, "nic")) out->nic = lookup(val, NIC, 4, VM_NIC_BOTH);
         else if (!strcmp(key, "keep_disk_changes")) out->writable = !strcmp(val, "yes");
+        else if (!strcmp(key, "control_port")) out->control_port = atoi(val);
     }
     if (out->ram_mb < 16) out->ram_mb = 16;
     if (out->ram_mb > 3072) out->ram_mb = 3072;
     if (out->cpus < 1) out->cpus = 1;
     if (out->cpus > 8) out->cpus = 8;
+    if (out->control_port < 0 || out->control_port > 65535) out->control_port = 0;
     return out->name[0] != 0;
 }
 

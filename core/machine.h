@@ -72,6 +72,12 @@ const uint32_t *machine_frame(machine_t *m, int *w, int *h);   // XRGB8888
 // The same, plus the rows [*y0, *y1) that changed since the previous call (empty when y0 >= y1).
 const uint32_t *machine_frame_rows(machine_t *m, int *w, int *h, int *y0, int *y1);
 void machine_frame_invalidate(machine_t *m);   // the next frame converts every row again
+// Which card machine_frame() shows: 0 the VGA/VBE card, 1 the G400. Doesn't render.
+int  machine_display_card(machine_t *m);
+// Where the guest's hardware cursor image is (its top-left corner, in screen pixels), when the
+// displayed card has one switched on (the G400's DAC cursor). False otherwise (VESA: BeOS draws
+// the pointer itself, so the emulator can't see it).
+bool machine_cursor_pos(machine_t *m, int *x, int *y);
 uint64_t machine_idle_ns(const machine_t *m);   // host time spent waiting while the guest CPU was halted
 int  machine_text(machine_t *m, char *out, int out_len);       // text-mode screen as ASCII
 // Read guest physical memory (diagnostics).

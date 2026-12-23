@@ -728,6 +728,15 @@ int main(void)
         for (int i = 0; i < 1024; i++) g.vram[0x100000 + i] = (uint8_t)rnd(256);
         g.curpos[0] = 100; g.curpos[2] = 120;
         CHECK(g400_active(&g), "g400: test mode active");
+        {   // the control port's moveto reads the cursor position: CURPOS - 64, 12 bits each
+            int cx, cy;
+            CHECK(g400_cursor_pos(&g, &cx, &cy) && cx == 36 && cy == 56, "g400: cursor position");
+            g.curpos[0] = 0x10; g.curpos[1] = 0x05; g.curpos[2] = 0x20; g.curpos[3] = 0xF0;   // high nibbles ignored
+            CHECK(g400_cursor_pos(&g, &cx, &cy) && cx == 0x510 - 64 && cy == 0x020 - 64, "g400: cursor position, high bits");
+            g.x[0x06] = 0;
+            CHECK(!g400_cursor_pos(&g, &cx, &cy), "g400: no cursor position when the cursor is off");
+            g.x[0x06] = 2; g.curpos[0] = 100; g.curpos[1] = 0; g.curpos[2] = 120; g.curpos[3] = 0;
+        }
         check_render_cache("g400 8 bpp + cursor", &g, g4_rnd_render, g4_rnd_mutate);
         g400_free(&g);
         mem_destroy(bus);

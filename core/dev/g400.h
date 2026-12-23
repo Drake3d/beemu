@@ -72,6 +72,9 @@ void g400_reset(g400_t *g);
 void g400_update(g400_t *g);                    // vertical-line interrupt
 bool g400_active(const g400_t *g);             // the driver has the CRTC in MGA mode
 const uint32_t *g400_render(g400_t *g, int *w, int *h);   // sets dirty_y0/dirty_y1
+// Top-left corner of the hardware cursor image in screen pixels (CURPOS - 64; negative near the
+// top/left edges). False when the cursor is off.
+bool g400_cursor_pos(const g400_t *g, int *x, int *y);
 
 // Register aperture access (exposed for tests).
 uint32_t g400_reg_read(g400_t *g, uint32_t off, int size);

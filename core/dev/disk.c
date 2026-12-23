@@ -55,6 +55,7 @@ void disk_close(disk_t *d)
     if (!d) return;
     for (size_t i = 0; i < d->n_slots; i++) free(d->chunks[i].data);
     free(d->chunks);
+    if (d->writable) fsync(d->fd);              // guest writes reach the image before beemu exits
     close(d->fd);
     free(d);
 }
