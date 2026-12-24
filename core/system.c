@@ -26,7 +26,7 @@ void cpu_tlb_invlpg(cpu_t *c, uint32_t lin)
     tlb_entry_t *e = &c->tlb[(lin >> 12) & (TLB_SIZE - 1)];
     if (e->vpn1 == (lin >> 12) + 1) e->vpn1 = 0;
     ftlb_entry_t *f = &c->ftlb[(lin >> 12) & (FTLB_SIZE - 1)];
-    if (f->vpn1 == (lin >> 12) + 1) memset(f, 0, sizeof *f);
+    if (f->vpn1 == (lin >> 12) + 1) memset(f, 0xFF, sizeof *f);
     for (int i = 0; i < JC_SIZE; i++)
         if (c->jc[i].body && (c->jc[i].lin >> 12) == (lin >> 12)) c->jc[i].body = NULL, c->jc[i].lin = 0;
 }
@@ -35,14 +35,14 @@ void cpu_tlb_invlpg(cpu_t *c, uint32_t lin)
 
 void cpu_ftlb_flush(cpu_t *c)
 {
-    memset(c->ftlb, 0, sizeof c->ftlb);
+    memset(c->ftlb, 0xFF, sizeof c->ftlb);   // all tags FTLB_NONE
     memset(c->jc, 0, sizeof c->jc);      // jump-cache targets were found through old mappings
 }
 
 void cpu_ftlb_drop_writes(cpu_t *c, uint32_t phys_page)
 {
     for (int i = 0; i < FTLB_SIZE; i++)
-        if (c->ftlb[i].vpn1 && c->ftlb[i].phys == phys_page) c->ftlb[i].tag[1] = c->ftlb[i].tag[3] = 0;
+        if (c->ftlb[i].vpn1 && c->ftlb[i].phys == phys_page) c->ftlb[i].tag[1] = c->ftlb[i].tag[3] = FTLB_NONE;
 }
 
 void cpu_ftlb_fill(cpu_t *c, uint32_t lin, bool write)
@@ -66,14 +66,14 @@ void cpu_ftlb_fill(cpu_t *c, uint32_t lin, bool write)
     if (write && (bus->page_flags[pg] & (PG_ROM | PG_CODE))) return;
     ftlb_entry_t *f = &c->ftlb[vpn & (FTLB_SIZE - 1)];
     if (f->vpn1 != vpn + 1 || f->phys != pg) {
-        memset(f, 0, sizeof *f);
+        memset(f, 0xFF, sizeof *f);
         f->vpn1 = vpn + 1;
         f->phys = pg;
         f->addend = (uint64_t)(uintptr_t)host - ((uint64_t)vpn << 12);
     }
     int u = user ? 2 : 0;
-    f->tag[u] = vpn + 1;                                     // a write permission implies read
-    if (write) f->tag[u + 1] = vpn + 1;
+    f->tag[u] = vpn;                                     // a write permission implies read
+    if (write) f->tag[u + 1] = vpn;
 }
 
 static _Noreturn void page_fault(cpu_t *c, uint32_t lin, bool present, bool write, bool user)
@@ -179,7 +179,7 @@ void cpu_watch_writes(cpu_t *c, mem_watch_t *w)
     if (!w) return;
     w->n = 0;
     w->lost = false;
-    for (int i = 0; i < FTLB_SIZE; i++) c->ftlb[i].tag[1] = c->ftlb[i].tag[3] = 0;
+    for (int i = 0; i < FTLB_SIZE; i++) c->ftlb[i].tag[1] = c->ftlb[i].tag[3] = FTLB_NONE;
 }
 
 bool cpu_watch_unchanged(const cpu_t *c)
@@ -409,8 +409,12 @@ static bool fetch_desc(cpu_t *c, uint16_t sel, desc_t *d)
     }
     if ((sel & ~7u) + 7u > limit) return false;
     uint32_t a = desc_addr(c, sel);
-    d->lo = sys_read(c, a, 4);
-    d->hi = sys_read(c, a + 4, 4);
+    uint8_t saved = c->sys_access;
+    c->sys_access = 1;
+    const uint8_t *h = cpu_fast_host(c, a, 8, 0);
+    if (h) memcpy(d, h, 8);
+    else { d->lo = cpu_read_lin(c, a, 4); d->hi = cpu_read_lin(c, a + 4, 4); }
+    c->sys_access = saved;
     return true;
 }
 

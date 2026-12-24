@@ -55,7 +55,7 @@ static void update(pic_t *p)
     if (get_irq(&p->c[1]) >= 0) p->c[0].irr |= 0x04;
     else                        p->c[0].irr &= (uint8_t)~0x04u;
     if (p->out) p->out(p->out_opaque, get_irq(&p->c[0]) >= 0);
-    else if (p->cpu) p->cpu->intr_line = get_irq(&p->c[0]) >= 0;
+    else if (p->cpu) cpu_set_intr(p->cpu, get_irq(&p->c[0]) >= 0);
 }
 
 void pic_set_irq(pic_t *p, int irq, int level)

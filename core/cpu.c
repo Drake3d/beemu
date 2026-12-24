@@ -27,6 +27,7 @@ void cpu_reset(cpu_t *c)
     c->mem = mem;
     c->io = io;
     c->ftlb_base = c->ftlb;
+    memset(c->ftlb, 0xFF, sizeof c->ftlb);     // all tags FTLB_NONE
     c->jc_base = c->jc;
     c->intr_ack = ack;
     c->intr_opaque = ack_opaque;

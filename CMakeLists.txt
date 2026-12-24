@@ -80,6 +80,9 @@ add_test(NAME mem COMMAND test_mem)
 # JIT: translation checks run anywhere; execution checks need an ARM64 host.
 beemu_test(test_jit)
 add_test(NAME jit COMMAND test_jit)
+# Random guest programs: the optimizing translator against a plain one.
+beemu_test(test_fuzz)
+add_test(NAME fuzz COMMAND test_fuzz)
 # Lazy flags: hand vectors everywhere, plus a randomized check against the real CPU on x86-64.
 beemu_test(test_flags)
 add_test(NAME flags COMMAND test_flags)

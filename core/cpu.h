@@ -100,13 +100,14 @@ typedef struct {
 
 // Fast TLB, read inline by generated code: for pages that are plain RAM (and, for
 // writes, not ROM and not holding translated code), host address = addend + linear
-// address. tag[user * 2 + write] is the linear page number + 1 when that access is
-// allowed, else 0. Filled by the slow path after a successful access (see system.c).
+// address. tag[user * 2 + write] is the linear page number when that access is
+// allowed, else FTLB_NONE. Filled by the slow path after a successful access (see system.c).
 #define FTLB_SIZE 1024
+#define FTLB_NONE 0xFFFFFFFFu
 typedef struct {
     uint32_t tag[4];
     uint64_t addend;
-    uint32_t vpn1;        // linear page number + 1 the entry describes (0 = empty)
+    uint32_t vpn1;        // linear page number + 1 the entry describes
     uint32_t phys;        // physical page number
 } ftlb_entry_t;           // 32 bytes: generated code indexes with LSL #5
 
@@ -170,6 +171,7 @@ typedef struct {
     jc_entry_t   *jc_base;    // = jc
     uint32_t *chain_from;     // block chaining: unlinked exit slot just taken (see jit.c)
     int32_t   chain_budget;   // chained block exits left before returning to the dispatcher
+    int32_t   chain_kicked;   // budget taken away by cpu_kick
 
     // --- segmentation / system ---
     seg_t    seg[6];
@@ -231,6 +233,22 @@ typedef struct {
 
     // TODO: local APIC pointer.
 } cpu_t;
+
+// Bring a CPU that is running generated code back to the dispatcher at the end of the current block
+// (blocks look only at the budget). The dispatcher then sees intr_line / exit_request.
+static inline void cpu_kick(cpu_t *c)
+{
+    if (c->chain_budget <= 0) return;
+    c->chain_kicked += c->chain_budget;
+    c->chain_budget = 0;
+}
+
+// Drive the INTR input. Always use this: just setting intr_line would not be noticed for a while.
+static inline void cpu_set_intr(cpu_t *c, bool on)
+{
+    c->intr_line = on;
+    if (on) cpu_kick(c);
+}
 
 // True if the current code segment defaults to 32-bit operand/address size.
 static inline bool cpu_code32(const cpu_t *c)
