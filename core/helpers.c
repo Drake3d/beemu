@@ -370,6 +370,47 @@ static void advance(cpu_t *c, int r, uint32_t am, int32_t step)
     c->gpr[r] = (c->gpr[r] & ~am) | ((c->gpr[r] + (uint32_t)step) & am);
 }
 
+// REP MOVS/STOS going up with 32-bit addresses: whole runs that stay within a page of plain memory at
+// once, up to `left` elements. Stops at the first element that needs the slow way (fast-TLB miss,
+// MMIO, a page with translated code, crossing a page, overlap); returns what is left of `left`.
+static uint32_t string_runs(cpu_t *c, const insn_t *in, int sseg, uint32_t left)
+{
+    uint32_t size = (uint32_t)in->opsize;
+    while (left && c->gpr[R_ECX]) {
+        uint32_t src = c->seg[sseg].base + c->gpr[R_ESI], dst = c->seg[S_ES].base + c->gpr[R_EDI];
+        uint32_t room = 0x1000u - (dst & 0xFFFu), sroom = 0x1000u - (src & 0xFFFu);
+        if (in->op == OP_MOVS && sroom < room) room = sroom;
+        uint32_t n = room / size;
+        if (n > c->gpr[R_ECX]) n = c->gpr[R_ECX];
+        if (n > left) n = left;
+        if (n == 0) break;                                  // the next element crosses a page
+        uint32_t len = n * size;
+        uint8_t *d = cpu_fast_host(c, dst, (int)len, 1);
+        if (!d) break;
+        if (in->op == OP_MOVS) {
+            const uint8_t *s = cpu_fast_host(c, src, (int)len, 0);
+            if (!s || (d > s && d < s + len)) break;        // overlapping upwards repeats a pattern
+            memmove(d, s, len);
+            c->gpr[R_ESI] += len;
+        } else {
+            uint32_t v = c->gpr[R_EAX];
+            if (size == 1) v = (v & 0xFFu) * 0x01010101u;
+            else if (size == 2) v = (v & 0xFFFFu) * 0x00010001u;
+            if (v == (v & 0xFFu) * 0x01010101u) memset(d, (int)(v & 0xFFu), len);
+            else {
+                uint64_t w = (uint64_t)v << 32 | v;
+                uint32_t i = 0;
+                for (; i + 8 <= len; i += 8) memcpy(d + i, &w, 8);
+                memcpy(d + i, &w, len - i);
+            }
+        }
+        c->gpr[R_EDI] += len;
+        c->gpr[R_ECX] -= n;
+        left -= n;
+    }
+    return left;
+}
+
 static uint32_t do_string(hx_t *h, const jit_hrec_t *rec)
 {
     cpu_t *c = h->c;
@@ -384,40 +425,16 @@ static uint32_t do_string(hx_t *h, const jit_hrec_t *rec)
     if ((in->op == OP_INS || in->op == OP_OUTS) && !cpu_io_allowed(c, port, size))
         cpu_fault(c, EXC_GP, 0);
 
-    // REP MOVS/STOS going up: whole runs that stay within a page of plain memory at once.
-    if (rep && step > 0 && in->addrsize == 4 && (in->op == OP_MOVS || in->op == OP_STOS)) {
-        for (uint32_t left = STR_CHUNK; left && c->gpr[R_ECX]; ) {
-            uint32_t src = c->seg[sseg].base + c->gpr[R_ESI], dst = c->seg[S_ES].base + c->gpr[R_EDI];
-            uint32_t room = 0x1000u - (dst & 0xFFFu), sroom = 0x1000u - (src & 0xFFFu);
-            if (in->op == OP_MOVS && sroom < room) room = sroom;
-            uint32_t n = room / (uint32_t)size;
-            if (n > c->gpr[R_ECX]) n = c->gpr[R_ECX];
-            if (n > left) n = left;
-            if (n == 0) break;                              // the next element crosses a page
-            uint32_t len = n * (uint32_t)size;
-            uint8_t *d = cpu_fast_host(c, dst, (int)len, 1);
-            if (!d) break;
-            if (in->op == OP_MOVS) {
-                const uint8_t *s = cpu_fast_host(c, src, (int)len, 0);
-                if (!s || (d > s && d < s + len)) break;    // overlapping upwards repeats a pattern
-                memmove(d, s, len);
-                c->gpr[R_ESI] += len;
-            } else if (size == 1) {
-                memset(d, (int)(c->gpr[R_EAX] & 0xFFu), len);
-            } else if (size == 2) {
-                uint16_t v = (uint16_t)c->gpr[R_EAX];
-                for (uint32_t i = 0; i < n; i++) memcpy(d + 2 * i, &v, 2);
-            } else {
-                uint32_t v = c->gpr[R_EAX];
-                for (uint32_t i = 0; i < n; i++) memcpy(d + 4 * i, &v, 4);
-            }
-            c->gpr[R_EDI] += len;
-            c->gpr[R_ECX] -= n;
-            left -= n;
-        }
-    }
+    bool runs = rep && step > 0 && in->addrsize == 4 && (in->op == OP_MOVS || in->op == OP_STOS);
+    int tries = runs ? 2 : 0;       // a slow access puts its page in the fast TLB: worth a second try
 
     for (uint32_t n = STR_CHUNK;; n--) {
+        if (tries) {
+            uint32_t left = string_runs(c, in, sseg, n);
+            tries = left != n ? 1 : tries - 1;
+            n = left;
+            if (n == 0 && c->gpr[R_ECX]) { c->eip = rec->eip; return JIT_EXIT_OK; }
+        }
         uint32_t cnt = c->gpr[R_ECX] & am;
         if (rep && cnt == 0) return 0;
         uint32_t src = c->seg[sseg].base + (c->gpr[R_ESI] & am);
@@ -463,6 +480,9 @@ static uint32_t do_string(hx_t *h, const jit_hrec_t *rec)
         c->gpr[R_ECX] = (c->gpr[R_ECX] & ~am) | cnt;
         if (stop || cnt == 0) return 0;
         if (n == 1) { c->eip = rec->eip; return JIT_EXIT_OK; }  // resume this REP in a later block
+        // A pointer entered a new page: whole runs may work again.
+        if (runs && (((dst + (uint32_t)size) & 0xFFFu) < (uint32_t)size ||
+                     (in->op == OP_MOVS && ((src + (uint32_t)size) & 0xFFFu) < (uint32_t)size))) tries = 2;
     }
 }
 

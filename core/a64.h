@@ -296,4 +296,134 @@ static inline void a64_mov_imm64(emit_t *e, int rd, uint64_t v)
     }
 }
 
+/* ---- SIMD and floating point (V registers) ----
+ * q: all 128 bits (else the low 64, the rest becomes zero). size: 0 bytes, 1 halfwords, 2 words,
+ * 3 doublewords. */
+// Three registers of the same shape.
+#define A64_V_ADD    0x0E208400u
+#define A64_V_SUB    0x2E208400u
+#define A64_V_MUL    0x0E209C00u
+#define A64_V_ADDP   0x0E20BC00u
+#define A64_V_SQADD  0x0E200C00u
+#define A64_V_UQADD  0x2E200C00u
+#define A64_V_SQSUB  0x0E202C00u
+#define A64_V_UQSUB  0x2E202C00u
+#define A64_V_URHADD 0x2E201400u
+#define A64_V_CMGT   0x0E203400u
+#define A64_V_CMHI   0x2E203400u
+#define A64_V_CMEQ   0x2E208C00u
+#define A64_V_SSHL   0x0E204400u
+#define A64_V_USHL   0x2E204400u
+#define A64_V_SMAX   0x0E206400u
+#define A64_V_SMIN   0x0E206C00u
+#define A64_V_UMAX   0x2E206400u
+#define A64_V_UMIN   0x2E206C00u
+#define A64_V_UABD   0x2E207400u
+#define A64_V_ZIP1   0x0E003800u
+#define A64_V_ZIP2   0x0E007800u
+#define A64_V_UZP2   0x0E005800u
+#define A64_V_SMULL  0x0E20C000u      // widening: q = take the high halves ("2" form)
+#define A64_V_UMULL  0x2E20C000u
+// The same, without a size (pass 0)
+#define A64_V_AND    0x0E201C00u
+#define A64_V_BIC    0x0E601C00u
+#define A64_V_ORR    0x0EA01C00u
+#define A64_V_EOR    0x2E201C00u
+#define A64_V_BSL    0x2E601C00u      // Vd = Vd ? Vn : Vm
+// Floating point: size 0 single, 1 double
+#define A64_V_FADD   0x0E20D400u
+#define A64_V_FSUB   0x0EA0D400u
+#define A64_V_FMUL   0x2E20DC00u
+#define A64_V_FDIV   0x2E20FC00u
+#define A64_V_FCMEQ  0x0E20E400u
+#define A64_V_FCMGE  0x2E20E400u
+#define A64_V_FCMGT  0x2EA0E400u
+#define A64_V_FACGT  0x2EA0EC00u
+static inline uint32_t a64_enc_v3(uint32_t base, int q, int size, int rd, int rn, int rm)
+{ return base | (uint32_t)q << 30 | (uint32_t)size << 22 | (uint32_t)rm << 16 | (uint32_t)rn << 5 | (uint32_t)rd; }
+
+// Two registers. The narrowing ones take the size of the result; q = write the high half ("2" form).
+#define A64_V_XTN    0x0E212800u
+#define A64_V_SQXTN  0x0E214800u
+#define A64_V_SQXTUN 0x2E212800u
+#define A64_V_UADDLP 0x2E202800u
+#define A64_V_CMEQ0  0x0E209800u
+#define A64_V_NOT    0x2E205800u      // size 0
+#define A64_V_UMINV  0x2E31A800u      // the smallest lane
+#define A64_V_FCVTL  0x0E217800u      // size 1: two singles -> doubles
+#define A64_V_FCVTN  0x0E216800u      // size 1: doubles -> two singles
+#define A64_V_SCVTF  0x0E21D800u      // size 0 single, 1 double
+#define A64_V_FCVTNS 0x0E21A800u
+#define A64_V_FCVTZS 0x0EA1B800u
+#define A64_V_FSQRT  0x2EA1F800u
+static inline uint32_t a64_enc_v2(uint32_t base, int q, int size, int rd, int rn)
+{ return base | (uint32_t)q << 30 | (uint32_t)size << 22 | (uint32_t)rn << 5 | (uint32_t)rd; }
+
+// Shifts by an immediate: right 1..lane bits, left 0..lane bits - 1.
+#define A64_V_SSHR   0x0F000400u
+#define A64_V_USHR   0x2F000400u
+#define A64_V_USRA   0x2F001400u      // shift right and add
+#define A64_V_SHL    0x0F005400u
+#define A64_V_SSHLL  0x0F00A400u      // widening left shift (n = 0: sign extension)
+static inline uint32_t a64_enc_vshr(uint32_t base, int q, int size, int rd, int rn, int n)
+{ return base | (uint32_t)q << 30 | (uint32_t)((16 << size) - n) << 16 | (uint32_t)rn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_vshl(uint32_t base, int q, int size, int rd, int rn, int n)
+{ return base | (uint32_t)q << 30 | (uint32_t)((8 << size) + n) << 16 | (uint32_t)rn << 5 | (uint32_t)rd; }
+
+// Lanes: DUP Vd, Vn[i] / DUP Vd, Rn / INS Vd[i], Vn[k] / INS Vd[i], Rn / UMOV Wd|Xd, Vn[i]; EXT
+static inline uint32_t a64_lane_(int size, int i) { return (uint32_t)((i << 1 | 1) << size) << 16; }
+static inline uint32_t a64_enc_vdup(int q, int size, int rd, int rn, int i)
+{ return 0x0E000400u | (uint32_t)q << 30 | a64_lane_(size, i) | (uint32_t)rn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_vdup_r(int q, int size, int rd, int rn)
+{ return 0x0E000C00u | (uint32_t)q << 30 | a64_lane_(size, 0) | (uint32_t)rn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_vins(int size, int rd, int i, int rn, int k)
+{ return 0x6E000400u | a64_lane_(size, i) | (uint32_t)(k << size) << 11 | (uint32_t)rn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_vins_r(int size, int rd, int i, int rn)
+{ return 0x4E001C00u | a64_lane_(size, i) | (uint32_t)rn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_umov(int size, int rd, int rn, int i)
+{ return 0x0E003C00u | (size == 3 ? 1u << 30 : 0) | a64_lane_(size, i) | (uint32_t)rn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_vext(int rd, int rn, int rm, int bytes)
+{ return 0x6E000000u | (uint32_t)rm << 16 | (uint32_t)bytes << 11 | (uint32_t)rn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_vmov(int rd, int rn) { return a64_enc_v3(A64_V_ORR, 1, 0, rd, rn, rn); }
+static inline uint32_t a64_enc_vzero(int rd) { return 0x6F00E400u | (uint32_t)rd; }
+static inline uint32_t a64_enc_vones(int rd) { return 0x6F07E7E0u | (uint32_t)rd; }
+// MOVI Vd.4S, #imm8, LSL #24
+static inline uint32_t a64_enc_vmovi_top(int rd, uint32_t b)
+{ return 0x4F006400u | (b >> 5) << 16 | (b & 31u) << 5 | (uint32_t)rd; }
+
+// Scalars; dbl: double (else single)
+#define A64_F_ADD   0x1E202800u
+#define A64_F_SUB   0x1E203800u
+#define A64_F_MUL   0x1E200800u
+#define A64_F_DIV   0x1E201800u
+#define A64_F_SQRT  0x1E21C000u       // rm = 0
+#define A64_F_TO_D  0x1E22C000u       // FCVT Dd, Sn (dbl = 0)
+#define A64_F_TO_S  0x1E624000u       // FCVT Sd, Dn (dbl = 0)
+#define A64_F_SCVTF 0x1E220000u       // Sd/Dd from Wn
+#define A64_F_CVTZS 0x1E380000u       // Wd from Sn/Dn, toward zero
+#define A64_F_CVTNS 0x1E200000u       // Wd from Sn/Dn, to nearest
+static inline uint32_t a64_enc_f(uint32_t base, int dbl, int rd, int rn, int rm)
+{ return base | (uint32_t)dbl << 22 | (uint32_t)rm << 16 | (uint32_t)rn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_fcmp(int dbl, int rn, int rm) { return a64_enc_f(0x1E202000u, dbl, 0, rn, rm); }
+static inline uint32_t a64_enc_fmov_ws(int rd, int vn) { return 0x1E260000u | (uint32_t)vn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_fmov_sw(int vd, int rn) { return 0x1E270000u | (uint32_t)rn << 5 | (uint32_t)vd; }
+static inline uint32_t a64_enc_fmov_xd(int rd, int vn) { return 0x9E660000u | (uint32_t)vn << 5 | (uint32_t)rd; }
+static inline uint32_t a64_enc_fmov_dx(int vd, int rn) { return 0x9E670000u | (uint32_t)rn << 5 | (uint32_t)vd; }
+
+// Loads and stores of 4, 8 or 16 bytes (the rest of the register becomes zero): [Xn, #off] with off a
+// multiple of the size, [Xn, Wm, UXTW].
+static inline uint32_t a64_vsize_(int n) { return n == 16 ? 0x00800000u : n == 8 ? 0xC0000000u : 0x80000000u; }
+static inline uint32_t a64_enc_vldst(bool store, int n, int vt, int rn, uint32_t off)
+{ assert(off % (uint32_t)n == 0 && off / (uint32_t)n < 4096);
+  return (store ? 0x3D000000u : 0x3D400000u) | a64_vsize_(n) | (off / (uint32_t)n) << 10 | (uint32_t)rn << 5 | (uint32_t)vt; }
+static inline uint32_t a64_enc_vldst_uxtw(bool store, int n, int vt, int rn, int rm)
+{ return (store ? 0x3C204800u : 0x3C604800u) | a64_vsize_(n) | (uint32_t)rm << 16 | (uint32_t)rn << 5 | (uint32_t)vt; }
+
+static inline uint32_t a64_enc_add_x_imm(int rd, int rn, uint32_t imm)
+{ assert(imm < 4096); return 0x91000000u | imm << 10 | (uint32_t)rn << 5 | (uint32_t)rd; }
+// ORR Wd, Wn, Wm, LSL #sh is a64_enc_alu_lsl. MSR NZCV, Xt:
+// MRS Xt, FPSR
+static inline uint32_t a64_enc_mrs_fpsr(int rt) { return 0xD53B4420u | (uint32_t)rt; }
+static inline uint32_t a64_enc_msr_nzcv(int rt) { return 0xD51B4200u | (uint32_t)rt; }
+
 #endif

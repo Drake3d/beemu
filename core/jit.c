@@ -4,6 +4,7 @@
 #include "flags.h"
 #include "fpu.h"
 #include "helpers.h"
+#include "simd.h"
 #include "system.h"
 #include <assert.h>
 #include <setjmp.h>
@@ -133,6 +134,7 @@ struct jit {
     bool      x87_inline;      // x87 data moves as ARM64 code (BEEMU_NO_X87_INLINE)
     bool      flag_opt;       // skip flags nobody can see, fuse compare and branch (BEEMU_NO_FLAG_OPT=1)
     bool      superblocks;    // blocks go on past a conditional branch (BEEMU_NO_SUPERBLOCKS=1)
+    bool      inline_simd;    // tr_simd (BEEMU_NO_INLINE_SIMD=1)
     bool      inline_more;    // tr_inline (BEEMU_NO_INLINE_MORE=1)
     bool      inline_alu;      // shifts and 32-bit multiplies as ARM64 code (BEEMU_NO_INLINE_ALU)
     bool      pause_yields;   // PAUSE ends the block (several CPUs share the thread): jit_set_smp()
@@ -374,7 +376,7 @@ typedef struct { uint32_t *site; uint32_t word; } fixup_t;
 
 /* Rarely executed code (misses of the fast TLB, exits through the dispatcher...) is collected while
  * a block is translated and emitted behind it, so the common path runs straight. */
-typedef enum { COLD_READ, COLD_WRITE, COLD_SMC, COLD_RET, COLD_EXIT, COLD_DYN, COLD_CHAIN, COLD_FPU, COLD_HELPER } cold_kind_t;
+typedef enum { COLD_READ, COLD_WRITE, COLD_SMC, COLD_RET, COLD_EXIT, COLD_DYN, COLD_CHAIN, COLD_FPU, COLD_HELPER, COLD_SIMD } cold_kind_t;
 // What a store's slow path has to do, when it hit translated code, before leaving the block:
 typedef enum {
     TAIL_NONE,      // nothing: the store is the instruction's last action
@@ -389,12 +391,13 @@ typedef struct {
     int8_t    addr, val, size;           // registers
     int8_t    cc_dst, cc_src1, cc_src2;
     uint8_t   cc_op;
+    uint8_t   vx, vm;                    // ctx_t.vx, vm where the code goes on: calls lose the V registers
     fixup_t   site[4];
     uint32_t *back;                      // where to go on
     uint32_t *slot;                      // COLD_EXIT: the chain slot, or NULL
     uint32_t  eip, next;                 // this instruction / where the block is left to
     const jit_hrec_t *rec;               // COLD_FPU
-    int       sl;                        // COLD_FPU: its list of branches (jit_t.sl)
+    int       sl;                        // COLD_FPU, COLD_SIMD: its list of branches (jit_t.sl)
 } cold_t;
 #define MAX_COLD (MAX_BLOCK_INSNS * 5 + 8)
 
@@ -414,9 +417,11 @@ typedef struct {
     bool       sti;        // the previous instruction was STI: exits must look for interrupts
     uint32_t   cs_base;    // CS base the block was translated under
     uint32_t   lin_page;   // linear page of the block (chained targets must be in it)
-    int        cc_known;   // cc_op describing the flag fields in cpu_t (0 = unknown / materialized)
+    int        cc_known;   // cc_op describing the flag fields in cpu_t (0 = unknown, CC_IN_EFLAGS)
     int        nz;         // K_* + 1 when the ARM flags still hold the current x86 flags, else 0
     uint8_t    nz_mask;    // conditions (cond >> 1) that can be read from them
+    uint8_t    vx, vm;     // XMM / MMX registers whose value is also in a V register (jit_simd.h)
+    uint8_t    simd;       // SIMD_*: what earlier instructions of the block have already checked
     uint32_t   mode;       // block_mode() the block is translated under
     bool       dyn_exit;   // block ends with a computed eip (ret, indirect jmp/call) or has several exits
     bool       wrote_mem;  // the current instruction needs a check for self-modified code at its end
@@ -427,6 +432,8 @@ typedef struct {
     int        n_cold;
     la_t      *la;         // decoded instructions by address (lookahead)
 } ctx_t;
+
+#define CC_IN_EFLAGS CC_OP__COUNT                            // cc_known: cc_op is CC_OP_EFLAGS
 
 typedef enum { ST_NEXT, ST_END, ST_FAIL, ST_INVALID } step_t;
 
@@ -507,7 +514,7 @@ static cold_t *cold_new(ctx_t *c, cold_kind_t kind)
     cold_t *k = &spare;
     if (c->n_cold < MAX_COLD) k = &c->cold[c->n_cold++];
     else c->e.overflow = true;                               // cannot happen; discard the block
-    *k = (cold_t){ .kind = (uint8_t)kind, .eip = c->eip };
+    *k = (cold_t){ .kind = (uint8_t)kind, .eip = c->eip, .vx = c->vx, .vm = c->vm };
     return k;
 }
 
@@ -614,7 +621,11 @@ static void finish_dyn(ctx_t *c, int r)
 
 // Call a C helper: x0 = cpu is set by the stub; other arguments must already be in place. The stubs
 // keep S_A, S_B, S_R and S_X; only those that need it see and change the guest registers.
-static void bl_to(ctx_t *c, const uint32_t *target) { emit(c, a64_enc_bl((int32_t)(target - c->e.p))); }
+static void bl_to(ctx_t *c, const uint32_t *target)
+{
+    emit(c, a64_enc_bl((int32_t)(target - c->e.p)));
+    c->vx = c->vm = 0;
+}
 
 static void call(ctx_t *c, const void *fn)
 {
@@ -865,6 +876,13 @@ static int emit_cond(ctx_t *c, int cond)
                 return arm_cond(kind, cond);
             }
         }
+    }
+    static const uint16_t BITS[8] = { EFL_OF, EFL_CF, EFL_ZF, EFL_CF | EFL_ZF, EFL_SF, EFL_PF, 0, 0 };
+    if (c->j->inline_flags && c->cc_known == CC_IN_EFLAGS && BITS[base]) {
+        ld(c, T0, OFF_EFLAGS);
+        emit(c, a64_enc_movz(T1, BITS[base], 0));
+        emit(c, a64_enc_tst_w(T0, T1));
+        return (cond & 1) ? A64_EQ : A64_NE;
     }
     emit(c, a64_enc_movz(1, (uint16_t)cond, 0));
     call(c, (const void *)h_cond);
@@ -1148,7 +1166,7 @@ static step_t tr_incdec(ctx_t *c, const insn_t *in)
     cc_op_t cc = inc ? CC_OP_INC8 : CC_OP_DEC8;
     int ea = to_mem ? emit_ea(c, in) : -1, a, rd = dest_reg(&in->dst, S_R);
     // INC/DEC preserve CF: keep the old one in cc_src1 (where it already is after another INC/DEC)
-    int known = c->cc_known > 0 ? (c->cc_known - 1) / 3 : -1;
+    int known = c->cc_known > 0 && c->cc_known < CC_OP__COUNT ? (c->cc_known - 1) / 3 : -1;
     bool have_cf = known == K_INC || known == K_DEC;
     if (live && !have_cf) get_cf(c, S_X);
     if (to_mem) { rmw_read(c, ea, size, S_A); a = S_A; }
@@ -1525,6 +1543,7 @@ static void call_helper(ctx_t *c, const jit_hrec_t *r)
 // the block with that exit code (helper_exec has set cpu->eip).
 static step_t tr_helper(ctx_t *c, const insn_t *in, bool ends)
 {
+    if (in->op != OP_SIMD || (in->opcode & 0xFF) == 0x77 || (in->opcode & 0xFF) == 0xAE) c->simd = 0;
     const jit_hrec_t *r = new_rec(c, in);
     if (!r) return ST_FAIL;
     call_helper(c, r);
@@ -2288,7 +2307,7 @@ static void set_eflags_w0(ctx_t *c)
 {
     st(c, 0, OFF_EFLAGS);
     st(c, A64_ZR, OFF_CC_OP);                                // CC_OP_EFLAGS
-    c->cc_known = 0;
+    c->cc_known = 0;                                         // (a C version of the instruction may leave lazy flags)
     c->nz = 0;
 }
 
@@ -2328,6 +2347,7 @@ static step_t tr_bt(ctx_t *c, const insn_t *in)
     bl_to(c, c->j->stub_flags);
     emit(c, a64_enc_bfi(0, S_X, 0, 1));
     set_eflags_w0(c);
+    c->cc_known = CC_IN_EFLAGS;
     if (cond >> 1 == 1) { emit(c, a64_enc_cmp_imm(S_X, 0)); set_nz(c, K_BIT, 2); }
     return ST_NEXT;
 }
@@ -2488,6 +2508,8 @@ static step_t tr_inline(ctx_t *c, const insn_t *in)
     }
 }
 
+static void simd_reload(ctx_t *c, const cold_t *k);
+
 static uint32_t fpu_fop(const insn_t *in)
 {
     return (uint32_t)(in->opcode & 7) << 8 | (uint32_t)in->mod << 6 | (uint32_t)in->reg << 3 | (uint32_t)in->rm;
@@ -2495,7 +2517,7 @@ static uint32_t fpu_fop(const insn_t *in)
 
 // The C path of an x87 instruction: the lean entry point, then, if it declines, the full helper.
 // Ends with branches to `back` (or falls through when back is NULL).
-static void emit_fpu_c(ctx_t *c, const jit_hrec_t *rec, uint32_t *back)
+static void emit_fpu_c(ctx_t *c, const jit_hrec_t *rec, uint32_t *back, const cold_t *k0)
 {
     const insn_t *in = &rec->in;
     uint32_t op = fpu_fop(in);
@@ -2511,8 +2533,10 @@ static void emit_fpu_c(ctx_t *c, const jit_hrec_t *rec, uint32_t *back)
         call(c, (const void *)fpu_jit_reg);
     }
     if (back) {
+        simd_reload(c, k0);
         branch_to(c, a64_enc_cbz_w(0, 0), back);
         call_helper(c, rec);
+        simd_reload(c, k0);
         branch_to(c, a64_enc_cbz_w(0, 0), back);
         branch_to(c, a64_enc_b(0), c->j->exit_stub);
         return;
@@ -2527,6 +2551,8 @@ static void emit_fpu_c(ctx_t *c, const jit_hrec_t *rec, uint32_t *back)
 
 static step_t tr_fpu(ctx_t *c, const insn_t *in)
 {
+    c->simd = 0;
+    c->vm = 0;                                               // (the MMX registers are x87's)
     const jit_hrec_t *rec = new_rec(c, in);
     if (!rec) return ST_FAIL;
     slowlist_t *sl = &c->j->sl[c->insns];
@@ -2538,9 +2564,11 @@ static step_t tr_fpu(ctx_t *c, const insn_t *in)
         k->back = c->e.p;
         return ST_NEXT;
     }
-    emit_fpu_c(c, rec, NULL);
+    emit_fpu_c(c, rec, NULL, NULL);
     return ST_NEXT;
 }
+
+#include "jit_simd.h"
 
 // Emit everything collected in c->cold (which may grow on the way), then the code an invalidated
 // block sends its callers to. Returns the latter.
@@ -2554,7 +2582,7 @@ static const uint32_t *emit_cold(ctx_t *c, uint32_t start_eip)
             emit(c, a64_enc_adr(T1, (int32_t)((k.slot - c->e.p) * 4)));
             emit(c, a64_enc_str_x(T1, R_CPU, OFF_CHAIN_FROM));
         }
-        if (k.kind == COLD_FPU) for (int f = 0; f < j->sl[k.sl].n; f++) patch_here(c, j->sl[k.sl].f[f]);
+        if (k.kind == COLD_FPU || k.kind == COLD_SIMD) for (int f = 0; f < j->sl[k.sl].n; f++) patch_here(c, j->sl[k.sl].f[f]);
         for (int f = 0; f < k.n; f++) patch_here(c, k.site[f]);
         switch ((cold_kind_t)k.kind) {
         case COLD_READ:
@@ -2564,6 +2592,7 @@ static const uint32_t *emit_cold(ctx_t *c, uint32_t start_eip)
             bl_to(c, j->stub_read);
             mov(c, k.val, 0);
             if (k.rmw) emit(c, a64_enc_movz_x(11, 0, 0));    // the write goes the slow way, too
+            simd_reload(c, &k);
             branch_to(c, a64_enc_b(0), k.back);
             break;
         case COLD_WRITE:
@@ -2572,6 +2601,7 @@ static const uint32_t *emit_cold(ctx_t *c, uint32_t start_eip)
             emit(c, a64_enc_mov_w(2, k.val));
             emit(c, a64_enc_movz(3, (uint16_t)k.size, 0));
             bl_to(c, j->stub_write);
+            simd_reload(c, &k);
             if (k.tail == TAIL_LATER || k.tail == TAIL_IGNORE) { branch_to(c, a64_enc_b(0), k.back); break; }
             // Self-modifying code: if the store hit translated code, finish the instruction and
             // leave the block; the rest of it may be stale.
@@ -2606,10 +2636,17 @@ static const uint32_t *emit_cold(ctx_t *c, uint32_t start_eip)
             break;
         }
         case COLD_FPU:
-            emit_fpu_c(c, k.rec, k.back);
+            emit_fpu_c(c, k.rec, k.back, &k);
+            break;
+        case COLD_SIMD:
+            call_helper(c, k.rec);
+            if (k.val) simd_reload_nzcv(c);
+            simd_reload(c, &k);
+            branch_to(c, a64_enc_b(0), k.back);
             break;
         case COLD_HELPER:
             call_helper(c, k.rec);
+            simd_reload(c, &k);
             branch_to(c, a64_enc_cbz_w(0, 0), k.back);
             branch_to(c, a64_enc_b(0), j->exit_stub);
             break;
@@ -2766,6 +2803,10 @@ static step_t translate_insn(ctx_t *c, const insn_t *in)
         step_t s = tr_inline(c, in);
         if (s != ST_FAIL) return s;
         c->e.p = at;
+    }
+    if (in->op == OP_SIMD && c->j->inline_simd && c->j->fastmem && simd_allowed(c->cpu, in)) {
+        step_t s = tr_simd(c, in);
+        if (s != ST_FAIL) return s;
     }
     if (helper_supports(in, &ends)) {
         c->cc_known = 0;
@@ -2968,6 +3009,8 @@ jit_t *jit_create(mem_bus_t *bus, size_t code_bytes)
     mem_set_map_change_cb(bus, on_map_change, j);
     const char *nm = getenv("BEEMU_NO_INLINE_MORE");
     j->inline_more = !(nm && *nm == '1');
+    const char *nv = getenv("BEEMU_NO_INLINE_SIMD");
+    j->inline_simd = !(nv && *nv == '1');
     const char *no = getenv("BEEMU_NO_FLAG_OPT");
     j->flag_opt = !(no && *no == '1');
     const char *ns = getenv("BEEMU_NO_SUPERBLOCKS");

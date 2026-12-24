@@ -185,12 +185,12 @@ typedef struct {
 
     // --- FPU / MMX / SSE (Pentium 3) ---
     // x87 stored as raw 80-bit extended; exactness vs. speed decision pending
-    uint8_t  st[8][10];
+    _Alignas(16) uint8_t st[8][10];    // (alignment: offsets generated code can encode)
     uint16_t fpu_cw, fpu_sw, fpu_tw;   // st[] is indexed by physical register; TOP is fpu_sw bits 11-13
     uint32_t fpu_ip, fpu_dp;           // last instruction / operand pointers (FNSTENV)
     uint16_t fpu_cs, fpu_ds, fpu_op;
     uint32_t mxcsr;
-    uint8_t  xmm[8][16];
+    _Alignas(16) uint8_t xmm[8][16];
 
     // --- SMP identity ---
     int      cpu_index;       // 0 .. n_cpus-1

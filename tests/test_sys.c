@@ -198,7 +198,7 @@ int main(void)
     run_guest("basic32", 0x10000, true, 104);   // = CHECK lines in the .asm
     run_guest("modes", 0x7C00, false, 25);      // 26 lines, the last is unreachable
     run_guest_with("ide", 0x10000, true, 47, ide_setup, ide_after);   // = CHECK lines
-    run_guest("x87", 0x10000, true, 33);      // = CHECK lines
+    run_guest("x87", 0x10000, true, 37);      // = CHECK lines
     run_guest("paging", 0x10000, true, 38);   // = CHECK lines
     run_guest("legacy", 0x10000, true, 70);   // = CHECKs run
 

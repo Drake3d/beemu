@@ -15,8 +15,11 @@
 
 // Is this 0F opcode an MMX/SSE/SSE2 one? (Which CPU has it is decided when it runs.)
 bool     simd_opcode(uint8_t op);
+// Does this CPU model have the instruction? (The rest of the encoding may still be invalid.)
+bool     simd_allowed(const cpu_t *c, const insn_t *in);
 // Execute one (in->op == OP_SIMD). lin = linear address of the memory operand. Always returns 0:
 // an encoding the CPU model lacks raises #UD.
+extern uint64_t simd_c_runs;      // how many times simd_exec ran (tests: did the generated code do the work?)
 uint32_t simd_exec(cpu_t *c, const insn_t *in, uint32_t lin);
 
 #endif

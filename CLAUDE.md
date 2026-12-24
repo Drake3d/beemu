@@ -40,7 +40,8 @@ All compatibility work lives in the emulator, which emulates hardware BeOS alrea
                       interrupt/exception delivery and fault unwinding, far jmp/call/ret, IRET,
                       LLDT/LTR, CRs, MSRs, CPUID, TSC, I/O permission bitmap
 - `core/helpers.h,c`  C implementations of the instructions the JIT doesn't generate inline
-- `core/simd.h,c`     MMX, SSE, SSE2, FXSAVE/FXRSTOR, MXCSR, on NEON and host floating point
+- `core/simd.h,c`     MMX, SSE, SSE2, FXSAVE/FXRSTOR, MXCSR, on NEON and host floating point (the complete C version)
+- `core/jit_simd.h`   the same instructions as generated NEON code for ordinary cases (included by jit.c only)
 - `core/a64.h`        ARM64 instruction encoders
 - `core/jit.h,c`      baseline JIT: block translator, helper-record arena, block cache, dispatcher
                       (takes hardware interrupts between blocks)
@@ -128,7 +129,7 @@ code-page invalidations, full flushes, chain links) and the hottest dispatcher e
 `BEEMU_NO_FASTMEM=1`, `BEEMU_NO_CHAIN=1`, `BEEMU_NO_INLINE_FLAGS=1`, `BEEMU_NO_JUMP_CACHE=1` turn off
 the inline memory path, block chaining, inline condition evaluation, the jump cache (to bisect a JIT
 bug); `BEEMU_NO_INLINE_ALU=1` (shifts/MUL), `BEEMU_NO_X87_INLINE=1` (x87 moves), `BEEMU_NO_X87_JIT=1`
-(x87 entry-point calls), `BEEMU_NO_INLINE_MORE=1`, `BEEMU_NO_FLAG_OPT=1`, `BEEMU_NO_SUPERBLOCKS=1` (see "How the JIT works"), `BEEMU_NO_FPU_FAST=1` / `BEEMU_NO_FPU_NATIVE=1` (C fast paths / integer
+(x87 entry-point calls), `BEEMU_NO_INLINE_MORE=1`, `BEEMU_NO_INLINE_SIMD=1` (MMX/SSE), `BEEMU_NO_FLAG_OPT=1`, `BEEMU_NO_SUPERBLOCKS=1` (see "How the JIT works"), `BEEMU_NO_FPU_FAST=1` / `BEEMU_NO_FPU_NATIVE=1` (C fast paths / integer
 arithmetic in them) do the same for the newer code; `BEEMU_STEP=1` translates one instruction per block;
 `BEEMU_TRACE=lo-hi` (hex linear addresses) prints each block's instruction and registers to stderr;
 `BEEMU_TRACE_INT=1` logs software interrupts; `BEEMU_TRACE_IDE=1` logs IDE commands, resets and
@@ -564,10 +565,27 @@ CMPXCHG, BT, INT/IRET, PUSHA/POPA), those instructions inline (`tr_inline`), a d
 first, and REP MOVS/STOS that copy a page's worth at a time. The register *cache* tried on 2026-11-06 (bindings per
 block, written back at its end) was slower and is gone. An x86 -> C helper round trip is what costs now: count
 `helper_exec` calls by `op` (temporary code) before optimizing anything else. Left there: MOV to segment registers,
-INT/IRET, RDTSC, MMX/SSE.
+INT/IRET, RDTSC.
 Integer benchmark used (`ibench`): the keyboard path to a Terminal, then three
 `i=0; time while [ $i -lt 10000 ]; do i=$((i+1)); done` and three `time gcc -O2 -c /tmp/x.c`,
 screenshot at 172 s; run builds interleaved. It is much steadier than the teapot's FPS counter.
+
+**MMX/SSE/SSE2 as NEON code, and fills (2026-12-24).** `core/jit_simd.h`; its header comment has the rules. Everything but
+FXSAVE/FXRSTOR, LDMXCSR/STMXCSR, MASKMOV, MOVNTI, RCP/RSQRT and the MMX and packed-double-to-int conversions is generated; unusual
+cases (denormal, infinite or NaN values, results near underflow, MXCSR not at its defaults, TLB miss, misaligned) branch to
+`simd_exec` before anything has changed.
+- Measured in RenkuOS (`--cpu pentium-m`, ns per instruction, loops of 16 dependent ones, Mac not idle), before -> after:
+  PADDD mm 11.8 -> 1.6, PADDD xmm 11.5 -> 1.3, MOVAPS load + store 14.8 -> 0.6, ADDPS 36 -> 1.7, MULSS/ADDSS 27 -> 2.6, MULSD/ADDSD
+  27 -> 2.6, MULPD/ADDPD 71 -> 2.0. Starting small programs isn't faster; MMX/SSE-heavy ones should be (no real one measured yet).
+- XMM r / MMX r is also kept in v20 + r within a block (`c->vx`, `c->vm`), written through to cpu_t. Anything that calls C loses
+  them: `bl_to` forgets, cold code that comes back must call `simd_reload`. x87 instructions drop `c->vm` (shared registers).
+- PE: an inexact result while MXCSR.PE is clear goes to C once, which sets it. MSR FPSR costs ~8 ns: don't clear it in generated code.
+- After (U)COMIS and BT, `cc_known` = `CC_IN_EFLAGS`: conditions are tested on the EFLAGS word instead of calling `h_cond`.
+- REP MOVS/STOS: one element that needed the slow way (first touch of a page) used to send the rest of the 64K-element chunk that
+  way. Now `string_runs` is tried again after it. 16 MB with an empty TLB: 1050 -> 26 ns/KB; RenkuOS `dd` from /dev/zero 0.4 -> 40 GB/s;
+  Python allocating 240 MB 1.3 -> 0.7 s.
+- Tests: `test_simd` requires that each form with generated code really used it (`simd_c_runs`); `test_fuzz` has MMX/SSE/x87 mixes, #GP
+  and page faults in them; `tests/a64_simd_words.h` holds the encoder words from Apple's assembler. 29 deliberate bugs, all caught.
 
 **SMP (2026-11-05).** `--cpus N` (1-8, default 1; per machine in the launcher). With N > 1 the machine
 gets local APICs (xAPIC at 0xFEE00000, version 0x11, IDs 0..N-1) and an I/O APIC (0xFEC00000, 24 pins,
@@ -601,7 +619,7 @@ the old machine exactly (no APIC at all).
 
 **Processor models (2026-12-23).** `--cpu pentium3` (default: 0x673 with MMX, SSE, FXSR, SEP) or `pentium-m`
 (0x695, adds SSE2 and CLFLUSH); `cpu_t.model`, kept across resets, also in saved machines and the launcher.
-- `core/simd.c` runs every MMX/SSE/SSE2 instruction as a C helper (OP_SIMD), on NEON and the host's FP with
+- `core/simd.c` can run every MMX/SSE/SSE2 instruction as a C helper (OP_SIMD; most are generated code now), on NEON and the host's FP with
   x86's NaN rules, MXCSR flags, rounding, DAZ/FTZ and #XF. `test_simd` compares 164,770 random vectors with x86
   (`ref_simd_x86` under Rosetta). Rosetta quirk left out of the comparison: DE on CMPUNORD/CMPORD.
 - `do_legacy()` in `helpers.c`: DAA DAS AAA AAS AAM AAD SALC BOUND ARPL LAR LSL VERR VERW. SYSENTER/SYSEXIT in `system.c`.
@@ -727,7 +745,7 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
 ## Next steps (in order)
 1. No app tested so far hits an emulator bug (list under Status). Next candidates for speed: the
    common x87 forms are ARM64 code now (see "x87 speed"; the teapot no longer gains from x87 work);
-   segment loads, INT/IRET, RDTSC and MMX/SSE still go through C (see "Faster translated code"). Measure with the in-guest integer benchmark, builds interleaved. Input leftovers: IntelliMouse wheel
+   segment loads, INT/IRET and RDTSC still go through C (see "Faster translated code"). Measure with the in-guest integer benchmark, builds interleaved. Input leftovers: IntelliMouse wheel
    (the mouse answers ID 0 to BeOS's 200/100/80 probe now), Mac ISO keyboard key swaps if needed.
 2. (Done: LEAVE is restartable; CMPXCHG's C version no longer changes the flags before a write that faults.)
 3. #MF for unmasked x87 exceptions.
