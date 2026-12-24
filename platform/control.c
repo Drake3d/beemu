@@ -49,6 +49,8 @@
 #define REPLY_MAX    1024
 #define MAX_CLIENTS  8
 #define MS           1000000ull
+#define GAIN_BUCKETS 7            // packet sizes 1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-100
+#define PACKET_GAP   (100 * MS) // least time between closed-loop packets (see counts_for)
 
 typedef struct request {
     char line[LINE_MAX_LEN];
@@ -96,7 +98,7 @@ struct control {
     bool quit;
     int hot_x, hot_y;      // pointer hot spot inside the cursor image, learned in the corner
     bool hot_known;
-    double gain[2];        // pixels per count seen for the last big packet on each axis (0 = not yet)
+    double gain[GAIN_BUCKETS];   // most pixels per count seen for packets of 1, 2-3, 4-7, ... counts (0 = not yet)
     bool trace;            // BEEMU_TRACE_CONTROL=1: commands, replies and moveto's steps on stderr
     moveto_t mv;
     char done_reply[REPLY_MAX];
@@ -490,7 +492,8 @@ static bool parse(control_t *c, const control_target_t *t, const char *line)
         // from where the pointer is, so it doesn't sweep across menus on the way.
         int cx, cy;
         bool hw = t->cursor && t->cursor(t->opaque, &cx, &cy);
-        c->mv.phase = hw && c->hot_known ? 2 : 0;
+        // BeOS hides the pointer while keys are typed: then nudge it back into view first.
+        c->mv.phase = c->hot_known ? (hw ? 2 : 6) : 0;
         c->mv.n = 20;
         add(c, (step_t){ .kind = ST_MOVETO });
         return false;
@@ -499,17 +502,41 @@ static bool parse(control_t *c, const control_target_t *t, const char *line)
     return true;
 }
 
-// Packet size for `dist` pixels. Until a gain has been seen, R5's default acceleration is assumed
-// (~1.03 x (1 + 0.86 |d|) px per count of d): the largest packet that shouldn't overshoot. After
-// that, dist / gain, where gain is what the last packet of 4+ counts did. Acceleration makes small
-// packets move less per count than big ones, so this errs short and the loop closes the rest (Dano
-// accelerates much less than R5: ~2.9 px per count at 28 counts, where R5 does ~25).
-static int counts_for(int dist, double gain)
+static int bucket(int d)
 {
-    int d = 1;
-    if (gain > 0.2) d = (int)(dist / gain);
-    else while (d < 100 && 1.03 * (1 + 0.86 * (d + 1)) * (d + 1) <= dist) d++;
-    return d < 1 ? 1 : d > 100 ? 100 : d;
+    int b = 0;
+    for (d = abs(d); d > 1 && b < GAIN_BUCKETS - 1; d >>= 1) b++;
+    return b;
+}
+
+// Packet size for `dist` pixels, from the most px per count each packet size has done so far.
+// BeOS's input_server accelerates by pointer speed: counts over the time since the previous move
+// event (and over both axes together), so quick packets move several times as far as the same
+// packet after a pause (Dano: 50 counts moved 55 px, the next 64 counts 301 px, a 44-count packet
+// 456 px; aimed with the gain of the one before, they overshot, swept the pointer out of an open
+// submenu and BeOS closed it). So packets go out at least PACKET_GAP apart, which keeps the boost
+// small and repeatable, and each size is aimed with the most it has ever done, at 85% of the way.
+// Per size because bigger packets gain more per count (the boost grows with speed): a size never
+// measured borrows the nearest bigger size's gain, which overestimates (safe), or, beyond the
+// biggest measured, that one's gain scaled up with the size. Before any measurement, R5's default
+// curve (~1.03 x (1 + 0.86 |d|) px per count) is assumed: steep, so the first packets are small.
+// Erring short costs a packet; overshooting can hover or click the wrong thing.
+static int counts_for(control_t *c, int dist)
+{
+    int best = 1;
+    for (int d = 2; d <= 100; d++) {
+        int b = bucket(d), k;
+        double g = 0;
+        for (k = b; k < GAIN_BUCKETS && c->gain[k] <= 0; k++) {}
+        if (k < GAIN_BUCKETS) g = c->gain[k];
+        else {
+            for (k = b - 1; k >= 0 && c->gain[k] <= 0; k--) {}
+            if (k >= 0) g = c->gain[k] * (double)d / (double)(1 << (k + 1));   // vs the bucket's top size
+            else g = 1.03 * (1 + 0.86 * d);
+        }
+        if (d * g <= 0.85 * dist) best = d; else break;
+    }
+    return best;
 }
 
 // One moveto step; returns true when finished (reply in done_reply).
@@ -543,6 +570,17 @@ static bool moveto_step(control_t *c, const control_target_t *t, uint64_t now)
         }
         c->due = now;
         return false;
+    case 6:                                         // pointer hidden by typing: a 1-count nudge shows it
+        t->mouse(t->opaque, 1, 0, c->buttons);
+        v->phase = 7;
+        c->due = now + 60 * MS;
+        return false;
+    case 7:
+        if (!hw) { v->phase = 0; v->n = 20; c->due = now; return false; }   // still none: via the corner
+        v->last_x = x; v->last_y = y;
+        v->phase = 2;
+        c->due = now;
+        return false;
     case 4: case 5:                                 // open loop: 1-count packets
         if (v->n > 0) {
             t->mouse(t->opaque, v->phase == 4, v->phase == 5, c->buttons);
@@ -559,7 +597,8 @@ static bool moveto_step(control_t *c, const control_target_t *t, uint64_t now)
         if (hw && (x != v->last_x || y != v->last_y)) { v->last_x = x; v->last_y = y; v->changed_at = now; }
         bool moved = v->changed_at > v->sent_at;
         // Settled: moved and quiet for 20 ms, or nothing happened in 150 ms (a packet too small to move it).
-        if ((moved && now - v->changed_at < 20 * MS) || (!moved && now - v->sent_at < 150 * MS)) {
+        if ((moved && now - v->changed_at < 20 * MS) || (!moved && now - v->sent_at < 150 * MS) ||
+            now - v->sent_at < PACKET_GAP) {
             c->due = now + 4 * MS;
             return false;
         }
@@ -571,9 +610,11 @@ static bool moveto_step(control_t *c, const control_target_t *t, uint64_t now)
     int err[2] = { v->tx - px, v->ty - py }, d[2] = { 0, 0 }, pos[2] = { px, py };
     bool more = false;
     for (int i = 0; i < 2; i++) {
-        if (hw && abs(v->ax[i].sent) >= 4) {
+        if (hw && v->ax[i].sent) {
             int moved = (pos[i] - v->ax[i].from) * (v->ax[i].sent > 0 ? 1 : -1);
-            if (moved > 0) c->gain[i] = (double)moved / abs(v->ax[i].sent);
+            double g = (double)moved / abs(v->ax[i].sent);
+            int b = bucket(v->ax[i].sent);
+            if (moved > 0 && g > c->gain[b]) c->gain[b] = g;
         }
         int sign = err[i] > 0 ? 1 : err[i] < 0 ? -1 : 0;
         if (sign && v->ax[i].last_sign && sign != v->ax[i].last_sign) v->ax[i].flips++;
@@ -581,7 +622,7 @@ static bool moveto_step(control_t *c, const control_target_t *t, uint64_t now)
         // An axis is done on target, or within a pixel once it keeps stepping over it (a 1-count
         // packet moves ~2 px). It is moved again if the other axis's packets pushed it off.
         v->ax[i].done = !err[i] || (abs(err[i]) <= 1 && v->ax[i].flips >= 3);
-        if (!v->ax[i].done) { d[i] = sign * counts_for(abs(err[i]), c->gain[i]); more = true; }
+        if (!v->ax[i].done) { d[i] = sign * counts_for(c, abs(err[i])); more = true; }
         v->ax[i].sent = d[i];
         v->ax[i].from = pos[i];
     }

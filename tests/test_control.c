@@ -24,6 +24,7 @@ typedef struct { char kind; int a, b, c; uint64_t t; } ev_t;   // 'k' hid down, 
 static ev_t g_ev[4096];
 static int  g_nev;
 static bool g_hw_cursor = true;
+static bool g_hidden;                           // BeOS hides the pointer while typing, until it moves
 static double g_px = 400, g_py = 300;           // pointer (hot spot) position, screen pixels
 static const int HOT_X = 5, HOT_Y = 3, SCR_W = 1024, SCR_H = 768;
 static uint32_t g_fb[64 * 48];
@@ -36,12 +37,25 @@ static void f_key(void *o, int hid, bool down)
 
 // A pointer with acceleration unlike the control port's guess: 1.3 x (1 + 1.1 |d|) px per count.
 static double accel(int d) { return 1.3 * (1 + 1.1 * abs(d)) * d; }
+// Speed mode (like Dano's input_server): linear, but a packet of 3+ counts within 40 ms of the previous
+// one moves 4x as far. Records how far the pointer ever went past g_track_x (moving left from the right).
+static bool g_speed_mode;
+static uint64_t g_last_packet;
+static int g_track_x = -1, g_overshoot;
 
 static void f_mouse(void *o, int dx, int dy, uint8_t buttons)
 {
     (void)o;
     if (g_nev < 4096) g_ev[g_nev++] = (ev_t){ 'm', dx, dy, buttons, g_now };
-    g_px += accel(dx); g_py += accel(dy);
+    if (dx || dy) g_hidden = false;
+    if (g_speed_mode) {
+        bool fast = g_now - g_last_packet < 40 * MS;          // small packets stay ~1 px per count
+        g_px += (fast && abs(dx) >= 3 ? 4.4 : 1.1) * dx; g_py += (fast && abs(dy) >= 3 ? 4.4 : 1.1) * dy;
+        g_last_packet = g_now;
+    } else {
+        g_px += accel(dx); g_py += accel(dy);
+    }
+    if (g_track_x >= 0 && g_track_x - (int)g_px > g_overshoot) g_overshoot = g_track_x - (int)g_px;
     if (g_px < 0) g_px = 0;
     if (g_py < 0) g_py = 0;
     if (g_px > SCR_W - 1) g_px = SCR_W - 1;
@@ -53,7 +67,7 @@ static const uint32_t *f_frame(void *o, int *w, int *h) { (void)o; *w = 64; *h =
 static bool f_cursor(void *o, int *x, int *y)
 {
     (void)o;
-    if (!g_hw_cursor) return false;
+    if (!g_hw_cursor || g_hidden) return false;
     *x = (int)g_px - HOT_X;
     *y = (int)g_py - HOT_Y;
     return true;
@@ -213,11 +227,43 @@ int main(void)
     CHECK(g_now - t1 < 3000 * MS, "... without trying for long");
 
     // Without a hardware cursor: the open-loop fallback.
+    // Speed-dependent acceleration: the first packets are slow, later ones fast. Sizing packets by
+    // the slowest gain seen would overshoot; the port must stay on the near side of the target.
+    // A fresh instance, so no gain has been learned yet.
+    g_speed_mode = true;
+    control_t *c3 = control_create(0, err, sizeof err);
+    int fd3 = c3 ? connect_to(control_port(c3)) : -1;
+    CHECK(fd3 >= 0 && cmd(c3, fd3, "moveto 1000 200", r, sizeof r) && starts(r, "ok"), "moveto, speed mode: start");
+    static const int legs[] = { 700, 420, 300, 60 };
+    for (unsigned i = 0; fd3 >= 0 && i < sizeof legs / sizeof legs[0]; i++) {
+        g_now += 500 * MS;                  // a pause, as between a client's commands: the first packet is slow
+        g_track_x = legs[i]; g_overshoot = 0;
+        int sx = 0, sy = 0;
+        snprintf(line, sizeof line, "moveto %d 200", legs[i]);
+        CHECK(cmd(c3, fd3, line, r, sizeof r) && sscanf(r, "ok %d %d", &sx, &sy) == 2 && abs(sx - legs[i]) <= 1,
+              "moveto, speed mode: lands");
+        CHECK(g_overshoot <= 2, "moveto, speed mode: never far past the target");
+        if (g_overshoot > 2) printf("  %s: overshoot %d px\n", line, g_overshoot);
+    }
+    g_track_x = -1; g_speed_mode = false;
+    g_have = 0;
+    if (fd3 >= 0) close(fd3);
+    control_destroy(c3);
+
+    // Pointer hidden (typing): nudged back into view, not sent through the corner.
+    g_hidden = true;
+    int hx = 0, hy = 0;
+    CHECK(cmd(c, fd, "moveto 333 222", r, sizeof r) && sscanf(r, "ok %d %d", &hx, &hy) == 2 && abs(hx - 333) <= 1 &&
+          abs(hy - 222) <= 1, "moveto with the pointer hidden");
+    int slams = 0;
+    for (int k = 0; k < g_nev; k++) slams += g_ev[k].a == -100 && g_ev[k].b == -100;
+    CHECK(slams == 0 && g_nev > 0 && g_ev[0].a == 1 && g_ev[0].b == 0, "hidden pointer: a nudge, no corner trip");
+
     g_hw_cursor = false;
     CHECK(cmd(c, fd, "moveto 100 40", r, sizeof r) && !strcmp(r, "ok 100 40 approx"), "moveto approx");
     int ones = 0;
     for (int i = 0; i < g_nev; i++) ones += g_ev[i].a == 1 || g_ev[i].b == 1;
-    CHECK(ones == (int)(100 / 1.92 + 0.5) + (int)(40 / 1.92 + 0.5), "open loop: 1-count packets");
+    CHECK(ones == 1 + (int)(100 / 1.92 + 0.5) + (int)(40 / 1.92 + 0.5), "open loop: a nudge, then 1-count packets");
     CHECK(cmd(c, fd, "pointer", r, sizeof r) && starts(r, "err no hardware cursor"), "pointer without a cursor");
     CHECK(cmd(c, fd, "status", r, sizeof r) && !strcmp(r, "ok running card=vga width=64 height=48"), "status, vga");
     g_hw_cursor = true;
