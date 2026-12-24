@@ -11,6 +11,12 @@ enum {
     D_YTOP = 0x26, D_YBOT = 0x27, D_CXLEFT = 0x28, D_CXRIGHT = 0x29, D_FXLEFT = 0x2A, D_FXRIGHT = 0x2B,
 };
 
+/* Second drawing register block (0x2C00-0x2CFF, start aliases at 0x2D00). SRCORG/DSTORG: byte address in
+ * VRAM that source and destination pixel addresses are relative to; the low bits select memory and AGP
+ * access. The clip registers (YTOP/YBOT) are compared before DSTORG is added. */
+enum { R_SRCORG = 0x2CB4, R_DSTORG = 0x2CB8 };
+#define ORG_ADDR(v) ((v) & ~7u)
+
 /* DWGCTL fields */
 #define OPCOD(c)   ((c) & 0xF)
 #define ATYPE(c)   (((c) >> 4) & 7)
@@ -70,18 +76,19 @@ static int bpp_bytes(const g400_t *g)
 
 static uint32_t pix_mask(int b) { return b == 4 ? 0xFFFFFFFFu : (1u << (8 * b)) - 1; }
 
-static uint32_t rd_px(const g400_t *g, int64_t a, int b)
+// Pixel a (b bytes each) counted from byte address base.
+static uint32_t rd_px(const g400_t *g, uint32_t base, int64_t a, int b)
 {
-    uint64_t off = (uint64_t)a * (uint64_t)b;
+    uint64_t off = base + (uint64_t)a * (uint64_t)b;
     if (a < 0 || off + (uint64_t)b > G400_VRAM_SIZE) return 0;
     uint32_t v = 0;
     memcpy(&v, g->vram + off, (size_t)b);
     return v;
 }
 
-static void wr_px(g400_t *g, int64_t a, int b, uint32_t v)
+static void wr_px(g400_t *g, uint32_t base, int64_t a, int b, uint32_t v)
 {
-    uint64_t off = (uint64_t)a * (uint64_t)b;
+    uint64_t off = base + (uint64_t)a * (uint64_t)b;
     if (a < 0 || off + (uint64_t)b > G400_VRAM_SIZE) return;
     memcpy(g->vram + off, &v, (size_t)b);
 }
@@ -102,6 +109,7 @@ static int32_t sext(uint32_t v, int bits) { return (int32_t)(v << (32 - bits)) >
 typedef struct {
     int b;                       // bytes per pixel
     int32_t pitch, org;          // pixels
+    uint32_t srcorg, dstorg;     // bytes
     int32_t cxl, cxr;            // clip, inclusive
     int64_t ytop, ybot;          // clip, line start addresses
     bool clip;
@@ -114,8 +122,10 @@ static void setup(const g400_t *g, ctx_t *c)
 {
     uint32_t ctl = g->dwg[D_DWGCTL];
     c->b = bpp_bytes(g);
-    c->pitch = (int32_t)(g->dwg[D_PITCH] & 0xFFF);
+    c->pitch = (int32_t)(g->dwg[D_PITCH] & 0x1FFF);
     c->org = (int32_t)(g->dwg[D_YDSTORG] & 0xFFFFFF);
+    c->srcorg = ORG_ADDR(g->raw[R_SRCORG / 4]);
+    c->dstorg = ORG_ADDR(g->raw[R_DSTORG / 4]);
     c->cxl = (int32_t)(g->dwg[D_CXBNDRY] & 0xFFF);
     c->cxr = (int32_t)((g->dwg[D_CXBNDRY] >> 16) & 0xFFF);
     c->ytop = g->dwg[D_YTOP] & 0xFFFFFF;
@@ -156,11 +166,11 @@ static void put(g400_t *g, const ctx_t *c, int64_t la, int32_t x, uint32_t s)
     if (c->replace && c->plnwt == c->mask) {
         v = rop(c->bop, s, 0) & c->mask;
     } else {
-        uint32_t d = rd_px(g, a, c->b);
+        uint32_t d = rd_px(g, c->dstorg, a, c->b);
         v = rop(c->bop, s, d);
         v = (v & c->plnwt) | (d & ~c->plnwt);
     }
-    wr_px(g, a, c->b, v & c->mask);
+    wr_px(g, c->dstorg, a, c->b, v & c->mask);
 }
 
 /* ------------------------------------------------------------------ */
@@ -180,18 +190,18 @@ static bool clip_span(const ctx_t *c, int32_t *xa, int32_t *xb)
     return *xa <= *xb;
 }
 
-// Host pointer for pixels [a, a + n) of VRAM, or NULL if any of them is outside it.
-static uint8_t *span_ptr(g400_t *g, int64_t a, int32_t n, int b)
+// Host pointer for pixels [a, a + n) from byte address base, or NULL if any of them is outside it.
+static uint8_t *span_ptr(g400_t *g, uint32_t base, int64_t a, int32_t n, int b)
 {
     if (a < 0 || n <= 0) return NULL;
-    uint64_t off = (uint64_t)a * (uint64_t)b, len = (uint64_t)n * (uint64_t)b;
+    uint64_t off = base + (uint64_t)a * (uint64_t)b, len = (uint64_t)n * (uint64_t)b;
     if (off + len > G400_VRAM_SIZE) return NULL;
     return g->vram + off;
 }
 
-static bool fill_span(g400_t *g, int64_t a, int32_t n, int b, uint32_t v)
+static bool fill_span(g400_t *g, uint32_t base, int64_t a, int32_t n, int b, uint32_t v)
 {
-    uint8_t *p = span_ptr(g, a, n, b);
+    uint8_t *p = span_ptr(g, base, a, n, b);
     if (!p) return false;
     switch (b) {
     case 1: memset(p, (int)(v & 0xFF), (size_t)n); return true;
@@ -216,7 +226,7 @@ static void do_trap(g400_t *g)
         int64_t la = line_addr(&c, y);
         if (la < 0) continue;
         int32_t xa = x0, xb = x1 - 1;
-        if (fast && (!clip_span(&c, &xa, &xb) || fill_span(g, la + xa, xb - xa + 1, c.b, v))) continue;
+        if (fast && (!clip_span(&c, &xa, &xb) || fill_span(g, c.dstorg, la + xa, xb - xa + 1, c.b, v))) continue;
         for (int32_t x = x0; x < x1; x++) put(g, &c, la, x, s);
     }
     g->dwg[D_YDST] = (uint32_t)y & (c.ylin ? 0x7FFFFF : 0x3FFFFF);
@@ -249,7 +259,7 @@ static void do_bitblt(g400_t *g)
             // Source pixel for column x: AR3 + (x - x0), or AR3 - (x1 - x) scanning left.
             int64_t sa = (left ? ar3 - (x1 - xa) : ar3 + (xa - x0));
             int32_t cnt = xb - xa + 1;
-            if ((dp = span_ptr(g, la + xa, cnt, c.b)) && (sp = span_ptr(g, sa, cnt, c.b))) {
+            if ((dp = span_ptr(g, c.dstorg, la + xa, cnt, c.b)) && (sp = span_ptr(g, c.srcorg, sa, cnt, c.b))) {
                 memmove(dp, sp, (size_t)cnt * (size_t)c.b);
                 goto next;
             }
@@ -258,7 +268,7 @@ static void do_bitblt(g400_t *g)
             for (int32_t k = 0; k < w; k++) {
                 int64_t src = left ? ar3 - k : ar3 + k;
                 int32_t x = left ? x1 - k : x0 + k;
-                uint32_t s = rd_px(g, src, c.b);
+                uint32_t s = rd_px(g, c.srcorg, src, c.b);
                 if (trans && ((s ^ key) & keymask) == 0) continue;     // color key
                 put(g, &c, la, x, s);
             }
@@ -341,7 +351,7 @@ static uint8_t byte_read(g400_t *g, uint32_t off)
         return (uint8_t)((vr ? 0x08 : 0) | ((vr || ((now_ns(g) >> 12) & 1)) ? 0x01 : 0));
     }
     case 0x1FDE: return g->crtcext_idx;
-    case 0x1FDF: return g->crtcext[g->crtcext_idx & 7];
+    case 0x1FDF: return g->crtcext[g->crtcext_idx & 15];
     case DAC_PALWTADD: return g->pal_w;
     case DAC_PALDATA: {
         uint8_t v = g->pal[g->pal_r][g->pal_sub_r];
@@ -369,7 +379,7 @@ static void byte_write(g400_t *g, uint32_t off, uint8_t v)
     case 0x1FD4: g->crtc_idx = v; return;
     case 0x1FD5: g->crtc[g->crtc_idx & 0x3F] = v; return;
     case 0x1FDE: g->crtcext_idx = v; return;
-    case 0x1FDF: g->crtcext[g->crtcext_idx & 7] = v; return;
+    case 0x1FDF: g->crtcext[g->crtcext_idx & 15] = v; return;
     case DAC_PALWTADD: g->pal_w = v; g->pal_sub_w = 0; return;
     case DAC_PALDATA:
         g->pal[g->pal_w][g->pal_sub_w] = v;
@@ -446,6 +456,11 @@ void g400_reg_write(g400_t *g, uint32_t off, uint32_t v, int size)
         case R_OPMODE: g->opmode = v; return;
         default: g->raw[base / 4] = v; return;
         }
+    }
+    if ((off & ~0xFFu) == 0x2D00) {                         // "go" alias of the second block
+        g400_reg_write(g, off - 0x100, v, size);
+        execute(g);
+        return;
     }
     for (int i = 0; i < size; i++) byte_write(g, (off + (uint32_t)i) & 0x3FFF, (uint8_t)(v >> (8 * i)));
 }
@@ -569,7 +584,7 @@ const uint32_t *g400_render(g400_t *g, int *pw, int *ph)
     uint32_t offset = g->crtc[0x13] | (uint32_t)(g->crtcext[0] & 0x30) << 4;
     uint32_t pitch = offset * 16;
     uint32_t start = (g->crtc[0x0D] | (uint32_t)g->crtc[0x0C] << 8 | (uint32_t)(g->crtcext[0] & 0x0F) << 16 |
-                      (uint32_t)(g->crtcext[0] & 0x40) << 14) * 8;
+                      (uint32_t)(g->crtcext[0] & 0x40) << 14 | (uint32_t)(g->crtcext[8] & 0x01) << 21) * 8;
     int depth = g->x[X_MULCTRL] & 7;
     if (w != g->fb_w || h != g->fb_h) {
         free(g->fb);

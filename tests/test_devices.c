@@ -702,6 +702,51 @@ int main(void)
         for (int i = 0; i < 4; i++) same &= v[220 * 1280 + 200 + i] == 0x40 + i;
         CHECK(same && v[220 * 1280 + 204] == 0, "g400: right-to-left blit maps source columns and clips");
         DW(0x20, 0x04FF0000u);
+
+        // SRCORG/DSTORG (bytes): the picture starts 1 KB into VRAM, as with Haiku's hardware cursor.
+        // Through the span and the per-pixel path, at 8, 16 and 32 bpp; clipping ignores the origins.
+        #define PX(base, x, y) ((base) + ((uint32_t)(y) * 1280 + (uint32_t)(x)) * (uint32_t)bpp)
+        for (int pw = 0; pw < 3; pw++) {
+            uint32_t bpp = 1u << pw, so = 0x400, dorg = 0x400;
+            for (int slow = 0; slow < 2; slow++) {
+                memset(g.vram, 0, 8u << 20);
+                g400_reg_write(&g, 0x2CB4, so | 3, 4);      // the low bits aren't address bits
+                g400_reg_write(&g, 0x2CB8, dorg | 3, 4);
+                DW(0x01, (uint32_t)pw);
+                DW(0x07, 0xFFFFFFFFu);
+                DW(0x23, 1280);
+                DW(0x26, 0); DW(0x27, 299 * 1280);          // rows 0..299
+                DW(0x00, slow ? 0x000D7844u : 0x000C7844u); // source | ~dest needs the per-pixel path
+                DW(0x09, 0xFFFFFFFFu);
+                DW(0x21, 20u << 16 | 10);
+                g400_reg_write(&g, 0x1D88, 0u << 16 | 2, 4);    // row 0, 2 lines
+                bool in = true;
+                for (uint32_t i = 0; i < 10 * bpp; i++) in &= v[PX(dorg, 10, 0) + i] == 0xFF && v[PX(dorg, 10, 1) + i] == 0xFF;
+                CHECK(in && v[PX(0, 10, 0)] == 0 && v[PX(dorg, 10, 0) - 1] == 0 && v[PX(dorg, 20, 1)] == 0, "g400: DSTORG moves a fill");
+                g400_reg_write(&g, 0x1D88, 299u << 16 | 2, 4);
+                CHECK(v[PX(dorg, 10, 299)] == 0xFF && v[PX(dorg, 10, 300)] == 0, "g400: DSTORG doesn't move the clip rectangle");
+
+                g400_reg_write(&g, 0x2CB8, 0x100800, 4);    // copy to another origin
+                for (uint32_t i = 0; i < 8 * bpp; i++) g.vram[PX(so, 0, 100) + i] = (uint8_t)(0x40 + i);
+                DW(0x00, slow ? 0x440C4018u : 0x040C4018u); // with a color key that matches nothing: per pixel
+                DW(0x09, 0xEEEEEEEEu); DW(0x08, 0xFFFFFFFFu);
+                DW(0x16, 0);
+                DW(0x1B, 100 * 1280); DW(0x18, 100 * 1280 + 7); DW(0x1D, 1280);
+                DW(0x21, 207u << 16 | 200);
+                g400_reg_write(&g, 0x1D88, 200u << 16 | 1, 4);
+                CHECK(!memcmp(v + PX(0x100800, 200, 200), v + PX(so, 0, 100), 8 * bpp) && v[PX(0x100800, 208, 200)] == 0,
+                      "g400: SRCORG and DSTORG each move their side of a blit");
+            }
+        }
+        #undef PX
+        g400_reg_write(&g, 0x2CB4, 0, 4); g400_reg_write(&g, 0x2CB8, 0, 4);
+        DW(0x01, 0);
+        DW(0x23, 4096);                     // PITCH is 13 bits wide
+        DW(0x20, 0x0FFF0000u); DW(0x27, 100 * 4096);
+        DW(0x00, 0x000C7844u); DW(0x09, 0x77777777u);
+        DW(0x21, 1u << 16 | 0);
+        g400_reg_write(&g, 0x1D88, 50u << 16 | 1, 4);
+        CHECK(v[50 * 4096] == 0x77, "g400: a pitch of 4096 pixels");
         #undef DW
         g400_free(&g);
         mem_destroy(bus);
@@ -728,6 +773,19 @@ int main(void)
         for (int i = 0; i < 1024; i++) g.vram[0x100000 + i] = (uint8_t)rnd(256);
         g.curpos[0] = 100; g.curpos[2] = 120;
         CHECK(g400_active(&g), "g400: test mode active");
+        {   // CRTCEXT8 bit 0 is bit 21 of the start address (8-byte units): 16 MB
+            g400_reg_write(&g, 0x1FDE, 0x0000, 2);
+            g400_reg_write(&g, 0x1FDE, 0x0108, 2);
+            CHECK(g.crtcext[0] == 0, "g400: CRTCEXT8 isn't CRTCEXT0");
+            int w, h;
+            memset(g.pal[9], 0xFF, 3); memset(g.pal[0], 0, 3);
+            g.vram[(16u << 20) + 5] = 9;
+            uint8_t cur = g.x[0x06]; g.x[0x06] = 0;
+            const uint32_t *fb = g400_render(&g, &w, &h);
+            CHECK(fb && (fb[5] & 0xFFFFFF) != 0 && (fb[6] & 0xFFFFFF) == 0, "g400: display start above 16 MB");
+            g.x[0x06] = cur;
+            g400_reg_write(&g, 0x1FDE, 0x0008, 2);
+        }
         {   // the control port's moveto reads the cursor position: CURPOS - 64, 12 bits each
             int cx, cy;
             CHECK(g400_cursor_pos(&g, &cx, &cy) && cx == 36 && cy == 56, "g400: cursor position");
