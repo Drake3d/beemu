@@ -354,6 +354,13 @@ needs (found by disassembling it; the binaries are not stripped):
   The DAC cursor (64x64, 2 planes of 8 bytes per line) stores each plane line as a little-endian 64-bit
   word with the leftmost pixel in bit 63. With the disk set up under QEMU, R5 picks 1280x1024x8.
   `BEEMU_TRACE_G400=1` logs register accesses (FIFOSTATUS/STATUS/INSTS1 polling left out).
+- SRCORG/DSTORG (0x2CB4/0x2CB8, 2026-12-24): byte addresses added to a drawing operation's source and destination
+  pixels (YTOP/YBOT clip before DSTORG is added; the low 3 bits aren't address). R5's and Dano's g400 drivers never write
+  them; Haiku's/RenkuOS's `matrox` driver with `hardcursor true` puts the pointer image at 0 and the picture at 1 KB and
+  says so there. Ignoring them drew every fill and copy 256 pixels off at 32 bpp. Checked with RenkuOS + Dano's desktop at
+  1440x900x32: windows, dragging, pointer, Chart in DirectWindow mode at 60 FPS. Also from that driver: PITCH is 13 bits,
+  CRTCEXT8 bit 0 is bit 21 of the start address. Not emulated: its video overlay (BES), second head, bus-master drawing.
+  Reference: Haiku's open-source driver. Don't use Be's leaked source in ~/Desktop/BeOS (this repo is public).
 - The engine runs on the guest's time (synchronously, on the CPU thread), so solid fills and plain
   copies with all planes enabled go through memset/memmove spans; everything else (ROPs, plane masks,
   color keys, 24 bpp) takes the per-pixel path. `test_devices` runs the same checks through both.

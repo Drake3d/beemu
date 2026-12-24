@@ -8,6 +8,8 @@
 //     (palette, indexed X registers: pixel format, PLLs, cursor, DDC pins), cursor position
 //   - the 2D engine for RectangleFill/SpanFill/RectangleInvert (TRAP) and
 //     ScreenToScreen(Trans)Blit (BITBLT), started by writing a drawing register + 0x100
+//   - Haiku's and RenkuOS's matrox driver puts the picture 1 KB into VRAM (its hardware cursor is
+//     at 0) and gives that address in SRCORG/DSTORG
 //   - the vertical-line interrupt (IEN/ICLEAR bit 5) as its vertical-blank signal
 // This model runs drawing operations to completion when they are started (no FIFO
 // stalls, engine always idle), keeps the existing VGA card as the boot display, and is
@@ -38,7 +40,7 @@ typedef struct g400 {
     uint32_t raw[0x4000 / 4];       // registers kept as written (by dword), for everything else
 
     // VGA core through the aperture
-    uint8_t  misc, seq_idx, seq[8], crtc_idx, crtc[0x40], crtcext_idx, crtcext[8];
+    uint8_t  misc, seq_idx, seq[8], crtc_idx, crtc[0x40], crtcext_idx, crtcext[16];
     uint8_t  gctl_idx, gctl[16];
 
     // DAC
