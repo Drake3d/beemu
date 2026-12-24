@@ -1,6 +1,6 @@
 # beemu
 
-BeOS R5 / Dano emulator for Apple Silicon. JIT-only x86-32 -> ARM64, SMP-capable,
+BeOS R5 / Dano emulator for Apple Silicon (also runs 32-bit RenkuOS). JIT-only x86-32 -> ARM64, SMP-capable,
 stock BeOS drivers only in the guest. Firmware: SeaBIOS + SeaVGABIOS.
 
 ## Build (macOS, Apple Silicon)
@@ -18,9 +18,10 @@ DNS 10.0.2.3). BeOS uses whichever card its Network settings name, so images ins
 `--hostfwd tcp:8080:80` forwards a Mac port to the guest; `--net none` / `--nic none` turn it off.
 
 Video: VESA through SeaVGABIOS by default. `--video g400` adds an emulated Matrox G400 MAX that BeOS R5's
-own g400 driver accelerates (2D fills and blits, hardware cursor); pick resolution and depth in Screen prefs.
+own g400 driver accelerates (Dano, Haiku and RenkuOS drive it too; 2D fills and blits, hardware cursor); pick resolution and depth in Screen prefs.
 
-Processors: `--cpus 1-8` (default 1). BeOS R5 and Dano boot with all of them (local APICs, I/O APIC, MP table).
+Processor: a Pentium III (MMX, SSE) by default; `--cpu pentium-m` adds SSE2 for newer programs.
+`--cpus 1-8` sets how many (default 1). BeOS R5 and Dano boot with all of them (local APICs, I/O APIC, MP table).
 They all share one Mac core for now, so more CPUs don't make BeOS faster yet. Idle BeOS CPUs spin unless the
 guest is told it may halt them: add the line `hlt enabled` to `/boot/home/config/settings/kernel/drivers/kernel`
 inside BeOS (a stock kernel setting), or a multi-CPU machine keeps one Mac core busy.
@@ -92,7 +93,7 @@ BeOS hang at "Opening..." (a rebuilt app may need allowing again).
 ## Build order
 1. Platform window + test pattern  (done)
 2. Guest CPU state + decoder       (done: core/decode.c, tests/test_decode.c)
-3. Baseline JIT (done: integer ISA minus BCD and a few rare ops, inline + C helpers; core/jit.c, helpers.c, system.c)
+3. Baseline JIT (done: the whole Pentium III instruction set, SSE2 as an option; inline + C helpers; core/jit.c, helpers.c, system.c)
 3b. Lazy flags (done: core/flags.c, validated against real x86 hardware, used by the JIT)
 4. Memory bus (done: core/mem.c) + MMU + software TLB
 5. Devices + fw_cfg until SeaBIOS reaches POST (done: core/machine.c, core/dev/)

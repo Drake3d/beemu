@@ -46,6 +46,7 @@ typedef struct es1370 {
     void     *clock_opaque;
     uint64_t  t0;           // host time of output frame 0
     uint64_t  produced;     // output frames made since t0
+    uint32_t  seen[2][4];   // es1370_fed: the samples it saw last in each half
 
     void (*set_intx)(void *opaque, int level);
     void  *intx_opaque;
@@ -58,6 +59,10 @@ void es1370_reset(es1370_t *e);
 // Advance to the current host time: fetch samples, raise interrupts, emit sound.
 // Returns ns until the next interrupt is due (UINT64_MAX if none).
 uint64_t es1370_update(es1370_t *e);
+
+// Has the guest put new sound (not silence) into the DAC2 buffer since the last call? Looks at a few
+// samples of each half only: cheap enough for every time slice. For the scheduler (machine.c).
+bool es1370_fed(es1370_t *e);
 
 // Register access (exposed for tests): offset inside the I/O BAR.
 uint32_t es1370_read(es1370_t *e, uint32_t off, int size);

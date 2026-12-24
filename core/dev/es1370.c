@@ -321,6 +321,23 @@ next_event:;
     return best;
 }
 
+bool es1370_fed(es1370_t *e)
+{
+    if (!ch_running(e, DAC2)) return false;
+    const es1370_chan_t *ch = &e->ch[DAC2];
+    uint32_t half = ((ch->frame_cnt & 0xFFFF) + 1) * 2;
+    if (half < 64) return false;
+    bool fed = false;
+    for (uint32_t h = 0; h < 2; h++) {
+        uint32_t w[4];
+        mem_read_block(e->bus, ch->frame_addr + h * half + (half / 2 & ~15u), w, sizeof w);
+        if (!memcmp(w, e->seen[h], sizeof w)) continue;
+        memcpy(e->seen[h], w, sizeof w);
+        fed |= (w[0] | w[1] | w[2] | w[3]) != 0;
+    }
+    return fed;
+}
+
 /* ---- PCI ---- */
 
 static void pci_map(pci_dev_t *d, int bar, uint32_t addr, bool on)

@@ -204,6 +204,7 @@ typedef struct {
     // --- interrupt state ---
     bool     intr_line;       // INTR input asserted (driven by the PIC)
     bool     intr_shadow;     // MOV SS / POP SS: hold interrupts for one more block
+    uint32_t time_reads;      // RDTSC and IN so far: a loop doing these waits for time or a device
     bool     exit_request;    // a device wants jit_run to return (JIT_EXIT_REQUEST)
 
     // --- fault unwinding (see system.h) ---

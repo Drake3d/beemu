@@ -40,6 +40,7 @@ All compatibility work lives in the emulator, which emulates hardware BeOS alrea
                       interrupt/exception delivery and fault unwinding, far jmp/call/ret, IRET,
                       LLDT/LTR, CRs, MSRs, CPUID, TSC, I/O permission bitmap
 - `core/helpers.h,c`  C implementations of the instructions the JIT doesn't generate inline
+- `core/simd.h,c`     MMX, SSE, SSE2, FXSAVE/FXRSTOR, MXCSR, on NEON and host floating point
 - `core/a64.h`        ARM64 instruction encoders
 - `core/jit.h,c`      baseline JIT: block translator, helper-record arena, block cache, dispatcher
                       (takes hardware interrupts between blocks)
@@ -60,7 +61,7 @@ All compatibility work lives in the emulator, which emulates hardware BeOS alrea
 - `core/sound.h`      sound output interface: 16-bit stereo at SOUND_RATE (44100) to a callback
 - `main.c`            frontend: options (`--hda..--hdd`, `--cdrom`, `--boot c|d`, `--writable`, firmware,
                       `--ram`, `--nic`, `--net`, `--mac`, `--hostfwd`, `--video`, `--sound es1370|sb16|none`,
-                      `--wav FILE`, `--cpus 1-8`, `--vm`/`--save-vm`/`--list-vms`/`--menu`), SDL loop + audio,
+                      `--wav FILE`, `--cpus 1-8`, `--cpu pentium3|pentium-m`, `--vm`/`--save-vm`/`--list-vms`/`--menu`), SDL loop + audio,
                       `--headless`/`--screenshot`/`--script`, `--control PORT`
 - `core/dev/apic.h,c` local APICs (one per CPU) + I/O APIC, only when `--cpus` > 1 (see "SMP")
 - `platform/`         SDL3 backend; `png.c` screenshot writer (no SDL); `control.c` live remote control
@@ -94,7 +95,7 @@ In the app (detected by running from `*.app/Contents/MacOS`): firmware comes fro
 first; with no disk arguments and no `--headless` it shows the machine launcher (also `--menu` anywhere),
 and reports fatal errors in an alert. Finder's `-psn_` argument is ignored.
 Saved machines (2026-11-05): one `NAME.beemuvm` text file each (`name`, `hda`, `cdrom`, `boot disk|cd`, `ram`,
-`cpus`, `video vesa|g400`, `sound es1370|sb16|none`, `nic both|rtl8139|ne2k|none`, `keep_disk_changes`, and
+`cpus`, `cpu pentium-m` (only when set), `video vesa|g400`, `sound es1370|sb16|none`, `nic both|rtl8139|ne2k|none`, `keep_disk_changes`, and
 `control_port` only when set; the launcher keeps it through edits but has no field for it) in
 ~/Library/Application Support/beemu/VMs (`BEEMU_VM_DIR` overrides; tests use it). The launcher selects the
 machine started last (`last-vm`); the old `last-disk` + `video` files become a machine called "BeOS" the
@@ -576,6 +577,36 @@ the old machine exactly (no APIC at all).
 - Seen on the way, not SMP-specific: `shutdown -r` in R5 ends in a kernel debugger page fault in
   input_server (eip=1), with 1 CPU too.
 
+**Processor models (2026-12-23).** `--cpu pentium3` (default: 0x673 with MMX, SSE, FXSR, SEP) or `pentium-m`
+(0x695, adds SSE2 and CLFLUSH); `cpu_t.model`, kept across resets, also in saved machines and the launcher.
+- `core/simd.c` runs every MMX/SSE/SSE2 instruction as a C helper (OP_SIMD), on NEON and the host's FP with
+  x86's NaN rules, MXCSR flags, rounding, DAZ/FTZ and #XF. `test_simd` compares 164,770 random vectors with x86
+  (`ref_simd_x86` under Rosetta). Rosetta quirk left out of the comparison: DE on CMPUNORD/CMPORD.
+- `do_legacy()` in `helpers.c`: DAA DAS AAA AAS AAM AAD SALC BOUND ARPL LAR LSL VERR VERW. SYSENTER/SYSEXIT in `system.c`.
+- Something that is no instruction raises #UD (`jit_run`); it stops the machine only when the IDT has no room for it.
+- `tests/asm/legacy.asm` checks all this in the guest, and #NM, #XF, FXSAVE.
+
+**RenkuOS and Haiku (2026-12-23).** RenkuOS (32-bit, build00129) boots to its desktop with 1 or 2 CPUs, on VESA and the G400
+(its own `matrox` driver), with network and ssh. What it needed:
+- XADD wrote its register before a memory write that can fault; the restart then added the wrong value, which broke
+  the kernel's rw_locks and took net_server down. **Rule: a helper changes no register before a memory write that can fault.**
+- It uses DMA only if IDENTIFY says exactly one mode is selected: disks now power on with Ultra DMA 5 selected
+  (64 MB written in 0.9 s, was 4.0 s).
+- beemu ignores SIGPIPE: closing a forwarded connection ended the emulator.
+
+**Sound with several CPUs, and the delay (2026-12-23).** Reported: start-up sound "skippy, like static", and late. Two causes:
+- Skips (in the `--wav` recording too): all guest CPUs share one thread in equal turns, so BeOS's real-time mixer got only
+  its CPU's share while programs started on the others, and Dano's idle CPUs spin (no HLT). With 1 CPU BeOS's own
+  priorities protect the mixer. Now a CPU found in a loop that changes nothing (`cpu_spins`) gets 16 blocks instead of
+  1000; if all are in idle loops the thread sleeps up to 0.2 ms (only with interrupts on and no RDTSC/IN in the loop: the
+  first version also slept in BeOS's `spin()` and booting crawled); and the address space that last put sound into the
+  ES1370's buffer (`es1370_fed`, `sound_cr3`) gets 3 extra turns after each turn of the others. Gaps in the
+  start-up sound with 4 CPUs: Dano 18 -> 0-1, R5 10-13 -> 0-1. The SB16 doesn't have the extra turns.
+- Delay: the SDL queue crept from its 60 ms cushion to its 250 ms limit (about 200 ms on average) because the card and the
+  audio device run on different clocks, and then dropped samples. `platform_audio_write` now skips surplus silence and
+  plays up to 0.5% faster or slower: about 80-110 ms with SDL's dummy device, nothing dropped. Not yet listened to on a real device.
+- Test without a window or noise: `SDL_AUDIO_DRIVER=dummy SDL_VIDEO_DRIVER=dummy BEEMU_STATS=1`, and `--wav`.
+
 **SeaBIOS POSTs.** QEMU's SeaBIOS 1.17 runs on the emulated i440FX/PIIX3 machine: PCI enumeration and BAR
 assignment (same addresses as QEMU), MP/SMBIOS/PIR tables, TSC calibration against the PIT, SeaVGABIOS
 from the VGA ROM BAR (VBE detected through the Bochs dispi registers), text mode with the banner on screen,
@@ -596,8 +627,7 @@ resumption), and two cross-checks against real x86 behavior via Rosetta 2:
   It already caught one bug (CMPXCHG flag direction).
 - `flags_vs_x86`: the 453,596-check lazy-flags cross-check from `test_flags`, built for x86-64.
 
-What runs now: the whole Pentium III integer ISA except BCD ops, BOUND, ARPL, LAR/LSL, VERR/VERW,
-SYSENTER/SYSEXIT, and x87/MMX/SSE (those end the block with `JIT_EXIT_UNSUPPORTED`). Real mode and
+What runs now: the whole Pentium III instruction set, x87, MMX and SSE included (SSE2 with `--cpu pentium-m`). Real mode and
 protected mode at all four rings, with segmentation, IDT/IVT interrupts and exceptions (error codes,
 inter-privilege stack switch via a 32-bit TSS), far transfers, IRET, I/O permission checks.
 
@@ -654,27 +684,19 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
   Parity and the remaining CF/OF cases call `h_cond`/`cpu_get_cf`. `test_jit` checks all 16
   conditions for 12 ops x 3 sizes x 169 operand pairs against `cpu_eval_cond`.
 - Long REP string ops stop after 64K iterations and resume in a new block (eip stays on the instruction).
-- CPUID reports a Pentium III (family 6 model 7) with FPU, PSE, TSC, MSR, CX8, PGE and CMOV. Turn on
-  MMX/FXSR/SSE/APIC/MTRR/SEP in `system.c` as each is implemented.
+- CPUID: see "Processor models" (`do_cpuid` in `system.c`).
 
 ## Next steps (in order)
-0. **Sound needs work (reported by the user 2026-12-22, not investigated yet).** The startup sound is
-   very skippy, like static, on both R5 and Dano. Known so far (see "Sound", choppy sound): at boot BeOS's mixer misses its
-   deadlines, which leaves 46 ms gaps on the ES1370, and the host queue can run dry; whether that
-   explains the static is not known. Start by recording a boot with `--wav` and comparing it with what
-   the window plays (`BEEMU_STATS=1` prints dry-outs, padding and drops): noise in the WAV means the
-   guest or card side, a clean WAV means the SDL side. Both saved machines have 4 CPUs on one host
-   thread, the G400 and the ES1370, so also try 1 CPU. Not known yet: whether MediaPlayer music does it too.
 1. No app tested so far hits an emulator bug (list under Status). Next candidates for speed: the
    common x87 forms are ARM64 code now (see "x87 speed"; the teapot no longer gains from x87 work);
    the guest register cache was tried and is slower as built (see "Guest register cache": it would
    need per-block lookahead and superblocks first); keeping flag operands in registers instead of
    cpu_t, cheaper RDTSC. Measure with the in-guest integer benchmark, builds interleaved. Input leftovers: IntelliMouse wheel
    (the mouse answers ID 0 to BeOS's 200/100/80 probe now), Mac ISO keyboard key swaps if needed.
-2. A few inline instructions still change a register before a later memory write can fault (POP to
-   memory updates ESP first, LEAVE sets ESP before its pop): make them restartable if a guest needs it.
-3. Raise #UD for invalid opcodes (now `JIT_EXIT_INVALID`) and #MF for unmasked x87 exceptions.
-4. MMX and SSE (BeOS sets CR4.OSFXSR, so FXSAVE/FXRSTOR too), then CPUID bits for them.
+2. LEAVE still sets ESP before its pop, which can fault: make it restartable if a guest needs it. (XADD, POP to
+   memory, POPA and INS are; see "RenkuOS".)
+3. #MF for unmasked x87 exceptions.
+4. Haiku/RenkuOS leftovers: PAE (CR4.PAE still stops the machine), SSE3 and later, per-CPU host threads.
 5. Sound leftovers if wanted: OPL3 FM and MIDI on the SB16, ES1371/AC'97. Per-CPU host threads (the
    only way extra guest CPUs add speed; needs LSE atomics for LOCK, TLB shootdowns, a thread-safe
    device side), more optimizations (see 1). The R5 `shutdown -r` input_server crash. G400: more 2D ops if a guest uses them (lines, host-to-screen ILOAD), 3D later.
@@ -695,7 +717,8 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
   and string compares stay lazy; rotates, SHLD/SHRD, MUL/IMUL, BT*, BSF/BSR compute flags eagerly
   and set `CC_OP_EFLAGS` (MUL/IMUL in generated code use `CC_OP_MUL*` instead; same flag values).
   CMPXCHG's flags are those of `CMP dest, accumulator`.
-- `decode_insn()` returns OP_UNSUPPORTED with the correct length for x87/MMX/SSE so decoding never loses sync.
+- `decode_insn()` decodes every MMX/SSE/SSE2 form to OP_SIMD with the correct length; `core/simd.c` decides whether the CPU
+  model has it (else #UD).
 - A test-writing slip once failed the JIT execution tests: when patching bytes in a test program, check the
   offset against the opcode layout (patch the immediate, not the opcode).
 - x87: exact 80-bit via SoftFloat (decided). SoftFloat users must see the same `LITTLEENDIAN` and
@@ -707,7 +730,6 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
   its own `int N`). Stores done by C helpers (string ops, pushes in helpers) don't end the block yet.
 - Debug aids: `BEEMU_TRACE_INT=1` logs software interrupts; `BEEMU_DUMP=addr:len BEEMU_DUMP_FILE=f`
   dumps guest memory at the end of `--headless`; the dump shows PIC/PIT state.
-- Known decoder gaps: BCD ops, bound, arpl, lar/lsl, verr/verw, sysenter decode as unsupported.
 - LOCK is accepted on lockable instructions with a memory destination (invalid uses exit as
   `JIT_EXIT_INVALID`). That is correct while all guest CPUs share one host thread and switch only
   between blocks; per-CPU host threads will need LSE atomics. REP on non-string instructions is ignored.

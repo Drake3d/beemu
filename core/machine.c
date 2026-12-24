@@ -29,6 +29,9 @@
 
 #define JIT_CODE_BYTES (64u << 20)
 #define BLOCKS_PER_SLICE 4000
+#define SMP_SLICE  (BLOCKS_PER_SLICE / 4)   // with several CPUs
+#define SPIN_SLICE 16                       // for a CPU found spinning
+#define SOUND_TURNS 3                       // extra slices per round for the program feeding the sound card
 
 struct machine {
     int        frame_src;            // card shown by the last machine_frame: 0 VGA, 1 G400
@@ -46,6 +49,10 @@ struct machine {
     int        stop_cpu;              // CPU whose instruction stopped the machine
     apic_sys_t apic;                  // with n_cpus > 1
     bool       have_apic;
+    bool       idle_loop[MAX_CPUS];   // spinning, with interrupts on and without looking at a clock or port
+    bool       spinning[MAX_CPUS];    // at the end of its last slice: in a loop that changes nothing
+    uint32_t   turns[MAX_CPUS];
+    uint32_t   sound_cr3;             // address space that last wrote new sound for the card (0 = none)
     bool       wait_sipi[MAX_CPUS];   // AP after power-on or INIT: waits for a start-up IPI
 
     pic_t      pic;
@@ -730,10 +737,71 @@ static uint64_t update_devices(machine_t *m)
     return a < b ? a : b;
 }
 
+// Runs CPU i for up to `blocks` blocks.
+static jit_exit_t run_cpu(machine_t *m, int i, uint64_t blocks)
+{
+    jit_exit_t x = jit_run(m->jit, &m->cpus[i], blocks);
+    switch (x) {
+    case JIT_EXIT_LIMIT: case JIT_EXIT_HALT: case JIT_EXIT_REQUEST: case JIT_EXIT_OK:
+        break;
+    case JIT_EXIT_SHUTDOWN:
+        fprintf(stderr, "beemu: triple fault on CPU %d, resetting\n", i);
+        machine_reset(m);
+        break;
+    case JIT_EXIT_UNSUPPORTED: m->stop_cpu = i; stop(m, "unsupported instruction"); break;
+    case JIT_EXIT_INVALID:     m->stop_cpu = i; stop(m, "invalid instruction"); break;
+    default:                   m->stop_cpu = i; stop(m, "CPU stopped"); break;
+    }
+    return x;
+}
+
+// Is the CPU in a loop that waits for memory to change (an idle loop without HLT, a spin lock)? Steps it
+// a few blocks; if it comes back to the same address with the same registers, it is going round in
+// circles. A loop that writes memory could be mistaken for one, which only makes its turns shorter.
+static bool cpu_spins(machine_t *m, int i)
+{
+    cpu_t *c = &m->cpus[i];
+    uint32_t eip = c->eip, reads = c->time_reads, gpr[8];
+    memcpy(gpr, c->gpr, sizeof gpr);
+    for (int k = 0; k < 8; k++) {
+        if (run_cpu(m, i, 1) != JIT_EXIT_LIMIT || m->stopped) return false;
+        if (c->eip == eip && !memcmp(gpr, c->gpr, sizeof gpr)) {
+            m->idle_loop[i] = (c->eflags & EFL_IF) && c->time_reads == reads;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool cpu_ready(const machine_t *m, int i)
+{
+    const cpu_t *c = &m->cpus[i];
+    return !m->wait_sipi[i] && !(c->halted && !(c->intr_line && (c->eflags & EFL_IF)));
+}
+
+// One turn of CPU i on a machine with several. Returns false if it only went round in an idle loop.
+static bool smp_turn(machine_t *m, int i)
+{
+    cpu_t *c = &m->cpus[i];
+    apic_set_current(&m->apic, i);
+    jit_exit_t x = run_cpu(m, i, m->spinning[i] ? SPIN_SLICE : SMP_SLICE);
+    // PAUSE and HLT end a slice early by themselves.
+    // Looking for a spin costs about as much as a tenth of a slice, so a busy CPU is checked now and then.
+    bool look = m->spinning[i] || ++m->turns[i] % 8 == 0;
+    m->spinning[i] = look && x == JIT_EXIT_LIMIT && !m->stopped && cpu_spins(m, i);
+    if (m->have_es1370 && es1370_fed(&m->es1370)) m->sound_cr3 = c->cr3;
+    return !(m->spinning[i] && m->idle_loop[i]);
+}
+
 // The CPUs take turns on this thread, one time slice each, switching only between blocks (so
 // LOCKed instructions stay atomic). PAUSE ends a slice when there is more than one CPU, so a
 // spinning CPU hands over to the one holding the lock. The thread sleeps only when every CPU
-// is halted (or waiting for a start-up IPI) with nothing to deliver.
+// is halted (or waiting for a start-up IPI) with nothing to deliver, or going round in an idle loop.
+//
+// Equal turns would break the guest's priorities: on a real machine BeOS's real-time sound mixer has a
+// CPU to itself, here it would get 1/N of the time while programs start on the others, and miss its
+// deadlines. So spinning CPUs get very short turns, and a CPU running the address space that feeds the
+// sound card gets SOUND_TURNS more turns after each turn of the others.
 bool machine_run(machine_t *m, uint64_t ns)
 {
     uint64_t end = clock_host_ns() + ns;
@@ -742,29 +810,30 @@ bool machine_run(machine_t *m, uint64_t ns)
         if (m->reset_pending) machine_reset(m);
         uint64_t now = clock_host_ns();
         if (now >= end) break;
-        bool ran = false;
-        for (int i = 0; i < m->n_cpus && !m->stopped; i++) {
-            cpu_t *c = &m->cpus[i];
-            if (m->wait_sipi[i]) continue;
-            if (c->halted && !(c->intr_line && (c->eflags & EFL_IF))) continue;
-            ran = true;
-            if (m->have_apic) apic_set_current(&m->apic, i);
-            jit_exit_t x = jit_run(m->jit, c, m->n_cpus > 1 ? BLOCKS_PER_SLICE / 4 : BLOCKS_PER_SLICE);
-            switch (x) {
-            case JIT_EXIT_LIMIT: case JIT_EXIT_HALT: case JIT_EXIT_REQUEST: case JIT_EXIT_OK:
-                break;
-            case JIT_EXIT_SHUTDOWN:
-                fprintf(stderr, "beemu: triple fault on CPU %d, resetting\n", i);
-                machine_reset(m);
-                break;
-            case JIT_EXIT_UNSUPPORTED: m->stop_cpu = i; stop(m, "unsupported instruction"); break;
-            case JIT_EXIT_INVALID:     m->stop_cpu = i; stop(m, "invalid instruction"); break;
-            default:                   m->stop_cpu = i; stop(m, "CPU stopped"); break;
+        bool ran = false, busy = false;
+        if (m->n_cpus == 1) {
+            if (cpu_ready(m, 0)) { run_cpu(m, 0, BLOCKS_PER_SLICE); ran = busy = true; }
+        } else {
+            for (int i = 0; i < m->n_cpus && !m->stopped; i++) {
+                if (!cpu_ready(m, i)) continue;
+                ran = true;
+                busy |= smp_turn(m, i);
+                for (int s = 0; s < m->n_cpus && m->sound_cr3; s++)
+                    for (int k = 0; k < SOUND_TURNS && !m->stopped; k++) {
+                        if (s == i || m->cpus[s].cr3 != m->sound_cr3 || m->spinning[s] || !cpu_ready(m, s)) break;
+                        update_devices(m);
+                        smp_turn(m, s);
+                    }
+                if (i + 1 < m->n_cpus) update_devices(m);
             }
-            if (m->n_cpus > 1 && i + 1 < m->n_cpus) update_devices(m);
         }
-        if (!ran) {
-            uint64_t sl = wait;
+        if (!busy && !m->stopped) {
+            uint64_t sl = ran ? 0 : wait;
+            if (ran) {                               // only idle loops: look again soon, or when a device is due
+                sl = update_devices(m);
+                for (int i = 0; i < m->n_cpus; i++) if (m->cpus[i].intr_line) sl = 0;
+                if (sl > 200000) sl = 200000;
+            }
             if (sl > end - now) sl = end - now;
             if (sl > 2000000) sl = 2000000;
             struct timespec ts = { 0, (long)sl };

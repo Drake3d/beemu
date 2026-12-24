@@ -231,6 +231,8 @@ bool platform_poll_event(plat_event *out)
 static SDL_AudioStream *g_audio;
 static int g_audio_rate;
 static uint32_t g_cushion_bytes;
+static uint64_t g_queue_sum, g_queue_n, g_queue_max;      // bytes queued when more sound arrives
+static uint64_t g_skipped_bytes;                             // silence left out to keep the queue short
 static uint64_t g_underruns, g_dropped_bytes, g_padded_bytes;
 
 bool platform_audio_open(int rate)
@@ -256,10 +258,34 @@ bool platform_audio_open(int rate)
 // The emulated card produces sound in real time but in bursts (between time slices, not while a
 // frame is drawn), so the device would run dry between bursts and click. Keep a cushion: after
 // the queue empties, put g_cushion of silence in front of the next data; beyond 0.25 s, drop.
+//
+// The card and the Mac's audio device run on different clocks, so left alone the queue creeps up to that
+// limit and every sound comes a quarter of a second late. Hold it near the cushion: skip blocks of silence
+// while it is too long, and play up to 0.5% faster or slower (far too little to hear).
+static bool is_silent(const int16_t *s, int n)
+{
+    for (int i = 0; i < n * 2; i++) if (s[i] > 8 || s[i] < -8) return false;
+    return true;
+}
+
 void platform_audio_write(const int16_t *frames, int n)
 {
     if (!g_audio || n <= 0) return;
     int queued = SDL_GetAudioStreamQueued(g_audio);
+    if (queued > 0) {
+        g_queue_sum += (uint64_t)queued;
+        g_queue_n++;
+        if ((uint64_t)queued > g_queue_max) g_queue_max = (uint64_t)queued;
+    }
+    static double avg;                                // queue length, smoothed over about a second
+    static double ratio = 1.0;
+    double target = g_cushion_bytes ? g_cushion_bytes : g_audio_rate * 4 / 50;
+    if (queued == 0) avg = target;
+    else avg += (queued - avg) * (n < g_audio_rate ? (double)n / g_audio_rate : 1.0);
+    if (queued > target * 1.25 && avg > target && is_silent(frames, n)) { g_skipped_bytes += (uint64_t)n * 4; return; }
+    double want = 1.0 + (avg - target) / target * 0.005;
+    want = want > 1.005 ? 1.005 : want < 0.995 ? 0.995 : want;
+    if (want - ratio > 0.0002 || ratio - want > 0.0002) { ratio = want; SDL_SetAudioStreamFrequencyRatio(g_audio, (float)want); }
     if (queued > g_audio_rate * 4 / 4) { g_dropped_bytes += (uint64_t)n * 4; return; }
     if (queued == 0 && g_cushion_bytes) {
         static uint8_t zero[16384];
@@ -283,6 +309,10 @@ void platform_shutdown(void)
             fprintf(stderr, "beemu: audio: %llu underruns (device ran dry), %.2f s of silence padded, %.2f s dropped\n",
                     (unsigned long long)g_underruns, (double)g_padded_bytes / 4 / g_audio_rate,
                     (double)g_dropped_bytes / 4 / g_audio_rate);
+        if (getenv("BEEMU_STATS") && g_queue_n)
+            fprintf(stderr, "beemu: audio: waiting to be played: %.0f ms on average, %.0f ms at most; %.2f s of silence skipped\n",
+                    (double)g_queue_sum / (double)g_queue_n / 4 / g_audio_rate * 1000, (double)g_queue_max / 4 / g_audio_rate * 1000,
+                    (double)g_skipped_bytes / 4 / g_audio_rate);
         SDL_DestroyAudioStream(g_audio);
         g_audio = NULL;
     }

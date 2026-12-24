@@ -674,6 +674,7 @@ uint32_t helper_exec(cpu_t *c, const jit_hrec_t *rec)
         const operand_t *p = in->op == OP_IN ? &in->src : &in->dst;
         uint16_t port = (uint16_t)(p->kind == OPK_IMM ? in->imm : c->gpr[R_EDX]);
         if (!cpu_io_allowed(c, port, osz)) cpu_fault(c, EXC_GP, 0);
+        if (in->op == OP_IN) c->time_reads++;
         if (in->op == OP_IN) { reg_wr(c, R_EAX, osz, io_read(c->io, port, osz)); return 0; }
         io_write(c->io, port, reg_rd(c, R_EAX, osz), osz);
         c->eip = rec->next_eip;
@@ -690,6 +691,7 @@ uint32_t helper_exec(cpu_t *c, const jit_hrec_t *rec)
     case OP_SYSENTER: cpu_sysenter(c); return JIT_EXIT_OK;
     case OP_SYSEXIT:  cpu_sysexit(c);  return JIT_EXIT_OK;
     case OP_RDTSC: {
+        c->time_reads++;
         if ((c->cr4 & 4u) && !privileged(c)) cpu_fault(c, EXC_GP, 0);   // CR4.TSD
         uint64_t t = cpu_read_tsc(c);
         c->gpr[R_EAX] = (uint32_t)t; c->gpr[R_EDX] = (uint32_t)(t >> 32);
