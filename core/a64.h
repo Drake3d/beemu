@@ -149,6 +149,13 @@ static inline uint32_t a64_enc_ldp_post(int t1, int t2, int rn, int off) { retur
 static inline uint32_t a64_enc_stp_off (int t1, int t2, int rn, int off) { return a64_pair_(0xA9000000u, t1, t2, rn, off); }
 static inline uint32_t a64_enc_ldp_off (int t1, int t2, int rn, int off) { return a64_pair_(0xA9400000u, t1, t2, rn, off); }
 
+// STP / LDP Wt1, Wt2, [Xn, #off]  (off: multiple of 4, -256..252)
+static inline uint32_t a64_pair_w_(uint32_t base, int t1, int t2, int rn, uint32_t off)
+{ assert(!(off & 3) && off <= 252);
+  return base | ((off / 4) << 15) | ((uint32_t)t2 << 10) | ((uint32_t)rn << 5) | (uint32_t)t1; }
+static inline uint32_t a64_enc_stp_w(int t1, int t2, int rn, uint32_t off) { return a64_pair_w_(0x29000000u, t1, t2, rn, off); }
+static inline uint32_t a64_enc_ldp_w(int t1, int t2, int rn, uint32_t off) { return a64_pair_w_(0x29400000u, t1, t2, rn, off); }
+
 // STR / LDR Xt, [Xn, #off]  (off: multiple of 8, 0..32760)
 static inline uint32_t a64_enc_str_x(int rt, int rn, uint32_t off)
 { assert(!(off & 7) && off <= 32760); return 0xF9000000u | ((off >> 3) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
@@ -248,6 +255,18 @@ static inline uint32_t a64_enc_umulh(int rd, int rn, int rm)
 static inline uint32_t a64_enc_cmp_x_imm(int rn, uint32_t imm)
 { assert(imm < 4096); return 0xF100001Fu | (imm << 10) | ((uint32_t)rn << 5); }
 
+// UDIV / SDIV (| A64_X for 64 bits); MSUB Xd = Xa - Xn * Xm; EXTR Wd = low word of (Wn:Wm >> lsb),
+// RORV, REV; SXTW Xd, Wn
+static inline uint32_t a64_enc_udiv(int rd, int rn, int rm) { return 0x1AC00800u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static inline uint32_t a64_enc_sdiv(int rd, int rn, int rm) { return 0x1AC00C00u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static inline uint32_t a64_enc_msub_x(int rd, int rn, int rm, int ra)
+{ return 0x9B008000u | ((uint32_t)rm << 16) | ((uint32_t)ra << 10) | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static inline uint32_t a64_enc_extr(int rd, int rn, int rm, int lsb)
+{ return 0x13800000u | ((uint32_t)rm << 16) | ((uint32_t)lsb << 10) | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static inline uint32_t a64_enc_rorv(int rd, int rn, int rm) { return a64_enc_shiftv_(3, rd, rn, rm); }
+static inline uint32_t a64_enc_rev(int rd, int rn) { return 0x5AC00800u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+static inline uint32_t a64_enc_sxtw(int rd, int rn) { return 0x93407C00u | ((uint32_t)rn << 5) | (uint32_t)rd; }
+
 #define A64_RET 0xD65F03C0u
 #define A64_SP  31     // as a base register in loads/stores
 #define A64_ZR  31     // as a data register in ALU forms and STR
@@ -260,6 +279,7 @@ static inline void a64_mov_imm32(emit_t *e, int rd, uint32_t v)
     uint16_t lo = (uint16_t)v, hi = (uint16_t)(v >> 16);
     if (hi == 0)       a64_emit(e, a64_enc_movz(rd, lo, 0));
     else if (lo == 0)  a64_emit(e, a64_enc_movz(rd, hi, 1));
+    else if (hi == 0xFFFF) a64_emit(e, 0x12800000u | ((uint32_t)(uint16_t)~lo << 5) | (uint32_t)rd);   // MOVN
     else {
         a64_emit(e, a64_enc_movz(rd, lo, 0));
         a64_emit(e, a64_enc_movk(rd, hi, 1));

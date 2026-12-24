@@ -288,6 +288,7 @@ static void request_reset(void *opaque)
     machine_t *m = opaque;
     m->reset_pending = true;
     m->cpus[0].exit_request = true;
+    cpu_kick(&m->cpus[0]);
 }
 
 static void memory_changed(void *opaque) { jit_flush(((machine_t *)opaque)->jit); }

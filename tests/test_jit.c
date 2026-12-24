@@ -141,6 +141,18 @@ int main(void)
     CHECK(a64_enc_ldp_post(29, 30, A64_SP, 16) == 0xA8C17BFDu, "ldp x29,x30,[sp],#16");
     CHECK(a64_enc_stp_off(21, 22, A64_SP, 16)  == 0xA9015BF5u, "stp x21,x22,[sp,#16]");
     CHECK(a64_enc_ldp_off(21, 22, A64_SP, 16)  == 0xA9415BF5u, "ldp x21,x22,[sp,#16]");
+    CHECK(a64_enc_stp_w(21, 22, 19, 8)    == 0x29015A75u, "stp w21,w22,[x19,#8]");
+    CHECK(a64_enc_ldp_w(21, 22, 19, 8)    == 0x29415A75u, "ldp w21,w22,[x19,#8]");
+    CHECK(a64_enc_alu(A64_OP_AND | 0x60000000u, 9, 9, 10) == 0x6A0A0129u, "ands w9,w9,w10");
+    CHECK(a64_enc_alu_lsr(A64_OP_SUBS, A64_ZR, 12, 10, 12) == 0x6B4A319Fu, "cmp w12,w10,lsr #12");
+    CHECK((a64_enc_sub_imm(21, 21, 1) | 0x20000000u) == 0x710006B5u, "subs w21,w21,#1");
+    CHECK((a64_enc_udiv(1, 2, 3) | A64_X) == 0x9AC30841u, "udiv x1,x2,x3");
+    CHECK((a64_enc_sdiv(1, 2, 3) | A64_X) == 0x9AC30C41u, "sdiv x1,x2,x3");
+    CHECK(a64_enc_msub_x(1, 2, 3, 4)      == 0x9B039041u, "msub x1,x2,x3,x4");
+    CHECK(a64_enc_extr(1, 2, 3, 5)        == 0x13831441u, "extr w1,w2,w3,#5");
+    CHECK(a64_enc_rorv(1, 2, 3)           == 0x1AC32C41u, "ror w1,w2,w3");
+    CHECK(a64_enc_rev(1, 2)               == 0x5AC00841u, "rev w1,w2");
+    CHECK(a64_enc_sxtw(1, 2)              == 0x93407C41u, "sxtw x1,w2");
     CHECK(a64_enc_str_x(30, A64_SP, 48)   == 0xF9001BFEu, "str x30,[sp,#48]");
     CHECK(a64_enc_ldr_x(30, A64_SP, 48)   == 0xF9401BFEu, "ldr x30,[sp,#48]");
     CHECK(a64_enc_blr(16)                 == 0xD63F0200u, "blr x16");
@@ -164,7 +176,6 @@ int main(void)
     cpu_t cpu;
     setup_cpu(&cpu, 0x1000);
 
-    jit_set_regcache(jit, false);           // exact words below assume registers in cpu_t
     jit_block_info b1;
     CHECK(jit_get_block(jit, &cpu, &b1), "translate block 1");
     CHECK(b1.exit == JIT_EXIT_OK, "block 1 exits OK (ends at jmp)");
@@ -172,28 +183,16 @@ int main(void)
     CHECK(b1.guest_bytes == 19, "block 1 covers 19 guest bytes");
     CHECK(b1.end_eip == 0x1013, "block 1 ends at 0x1013");
     CHECK(!b1.dyn_exit, "block 1 has a static exit");
-    CHECK(b1.code[0] == 0xA9BA53F3u, "prologue: stp x19,x20,[sp,#-96]!");
-    CHECK(b1.code[4] == 0xA9046BF9u, "prologue: stp x25,x26,[sp,#64]");
-    CHECK(b1.code[6] == 0xAA0003F3u, "prologue: mov x19,x0");
-    CHECK(b1.code[7] == 0x528ACF15u, "movz w21,#0x5678");
-    CHECK(b1.code[8] == 0x72A24695u, "movk w21,#0x1234,lsl16");
-    CHECK(b1.code[9] == 0xB9000275u, "str w21,[x19] (eax)");
-    CHECK(b1.code[b1.nwords - 8] == 0x52800020u, "exit code OK");
-    CHECK(b1.code[b1.nwords - 2] == 0xA8C653F3u, "epilogue: ldp x19,x20,[sp],#96");
-    CHECK(b1.code[b1.nwords - 1] == A64_RET, "ends with ret");
-    jit_set_regcache(jit, true);            // the rest runs with the register cache
-    {   // the same block with the cache: eax is loaded into w25 first, then written there
-        jit_block_info bc;
-        CHECK(jit_get_block(jit, &cpu, &bc), "translate block 1 with the register cache");
-        CHECK(bc.code[7] == 0xB9400279u && bc.code[10] == 0x2A1503F9u, "regcache: ldr w25,[x19]; ...; mov w25,w21");
-    }
+    CHECK(b1.code[0] == 0x528ACF15u, "movz w21,#0x5678 (eax lives in w21)");
+    CHECK(b1.code[1] == 0x72A24695u, "movk w21,#0x1234,lsl16");
+    CHECK(b1.code[2] == 0x52800038u, "movz w24,#1 (ebx)");
+    CHECK(b1.stale > b1.code && b1.stale < b1.code + b1.nwords, "the way out of a stale block is behind it");
 
     cpu.eip = 0x1013;
     jit_block_info b2;
     CHECK(jit_get_block(jit, &cpu, &b2), "translate block 2");
     CHECK(b2.exit == JIT_EXIT_HALT, "block 2 is HALT");
     CHECK(b2.guest_insns == 1 && b2.dyn_exit, "block 2 is the single hlt (a helper call)");
-    CHECK(b2.code[b2.nwords - 1] == A64_RET, "block 2 ends with ret");
 
     // cache hit: same code, no new translation
     uint64_t before = jit_blocks_translated(jit);
@@ -239,17 +238,11 @@ int main(void)
     CHECK(jit_get_block(jit, &cpu, &b3), "16-bit stack block");
     CHECK(jit_blocks_translated(jit) == before + 1, "stack size is part of the cache key");
 
-    // jnz: the block has two exits, each storing its own eip
-    static const uint8_t JNZ[] = { 0x75, 0x10 };                 // jnz +0x10
+    // jnz: the taken side leaves the block, which goes on with the next instruction
+    static const uint8_t JNZ[] = { 0x75, 0x10, 0x40, 0xC3 };     // jnz +0x10; inc eax; ret
     mem_write_block(bus, 0x2400, JNZ, sizeof JNZ);
     cpu.eip = 0x2400;
-    CHECK(jit_get_block(jit, &cpu, &bu) && bu.dyn_exit && bu.end_eip == 0x2402, "jcc block: falls through to 0x2402");
-    int rets = 0, cbz = 0;
-    for (uint32_t i = 0; i < bu.nwords; i++) {
-        rets += bu.code[i] == A64_RET;
-        cbz += (bu.code[i] & 0xFF00001Fu) == 0x34000000u;      // cbz w0, ...
-    }
-    CHECK(rets == 2 && cbz == 1, "jcc block: one cbz, two returns");
+    CHECK(jit_get_block(jit, &cpu, &bu) && bu.dyn_exit && bu.guest_insns == 3 && bu.guest_bytes == 4, "jcc block: continues past the branch");
 
     // ret ends with a computed eip
     static const uint8_t RET[] = { 0xC3 };

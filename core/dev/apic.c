@@ -64,7 +64,7 @@ static bool pic_through(const lapic_t *l)
 
 static void update_line(lapic_t *l)
 {
-    l->cpu->intr_line = lapic_pending(l) || (pic_through(l) && l->sys->pic_int);
+    cpu_set_intr(l->cpu, lapic_pending(l) || (pic_through(l) && l->sys->pic_int));
 }
 
 static void accept(lapic_t *l, int vector, bool level)

@@ -7,6 +7,7 @@
 #include "system.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* ------------------------------------------------------------------ */
 /* Operand access                                                      */
@@ -320,13 +321,13 @@ static void do_cmpxchg(hx_t *h)
     const insn_t *in = h->in;
     int size = in->dst.size;
     uint32_t acc = reg_rd(c, R_EAX, size), d = op_rd(h, &in->dst) & msk(size);
-    lazy(c, CC_OP_SUB8, size, d - acc, d, acc);   // flags of CMP dest, accumulator
     if (acc == d) {
         op_wr(h, &in->dst, op_rd(h, &in->src));
     } else {
         if (in->dst.kind == OPK_MEM) op_wr(h, &in->dst, d);   // the bus always sees a write
         reg_wr(c, R_EAX, size, d);
     }
+    lazy(c, CC_OP_SUB8, size, d - acc, d, acc);   // flags of CMP dest, accumulator; last: the write can fault
 }
 
 static void do_cmpxchg8b(hx_t *h)
@@ -382,6 +383,39 @@ static uint32_t do_string(hx_t *h, const jit_hrec_t *rec)
 
     if ((in->op == OP_INS || in->op == OP_OUTS) && !cpu_io_allowed(c, port, size))
         cpu_fault(c, EXC_GP, 0);
+
+    // REP MOVS/STOS going up: whole runs that stay within a page of plain memory at once.
+    if (rep && step > 0 && in->addrsize == 4 && (in->op == OP_MOVS || in->op == OP_STOS)) {
+        for (uint32_t left = STR_CHUNK; left && c->gpr[R_ECX]; ) {
+            uint32_t src = c->seg[sseg].base + c->gpr[R_ESI], dst = c->seg[S_ES].base + c->gpr[R_EDI];
+            uint32_t room = 0x1000u - (dst & 0xFFFu), sroom = 0x1000u - (src & 0xFFFu);
+            if (in->op == OP_MOVS && sroom < room) room = sroom;
+            uint32_t n = room / (uint32_t)size;
+            if (n > c->gpr[R_ECX]) n = c->gpr[R_ECX];
+            if (n > left) n = left;
+            if (n == 0) break;                              // the next element crosses a page
+            uint32_t len = n * (uint32_t)size;
+            uint8_t *d = cpu_fast_host(c, dst, (int)len, 1);
+            if (!d) break;
+            if (in->op == OP_MOVS) {
+                const uint8_t *s = cpu_fast_host(c, src, (int)len, 0);
+                if (!s || (d > s && d < s + len)) break;    // overlapping upwards repeats a pattern
+                memmove(d, s, len);
+                c->gpr[R_ESI] += len;
+            } else if (size == 1) {
+                memset(d, (int)(c->gpr[R_EAX] & 0xFFu), len);
+            } else if (size == 2) {
+                uint16_t v = (uint16_t)c->gpr[R_EAX];
+                for (uint32_t i = 0; i < n; i++) memcpy(d + 2 * i, &v, 2);
+            } else {
+                uint32_t v = c->gpr[R_EAX];
+                for (uint32_t i = 0; i < n; i++) memcpy(d + 4 * i, &v, 4);
+            }
+            c->gpr[R_EDI] += len;
+            c->gpr[R_ECX] -= n;
+            left -= n;
+        }
+    }
 
     for (uint32_t n = STR_CHUNK;; n--) {
         uint32_t cnt = c->gpr[R_ECX] & am;

@@ -8,12 +8,9 @@
 // What remains (x87/MMX/SSE, BCD, ...) ends the block with JIT_EXIT_UNSUPPORTED
 // and leaves cpu->eip pointing at the offending instruction (none of its code runs).
 //
-// Generated blocks have the C signature   uint32_t block(cpu_t *cpu)
-// and return a jit_exit_t. The prologue keeps cpu_t* in x19 and saves x19..x24
-// and x30, so generated code can call C helpers (memory access, lazy flags).
-// Guest registers live in cpu_t and are loaded and stored around each
-// instruction (no host register mapping yet). Memory operands go through the
-// bus via cpu->mem, which must be set before running.
+// Blocks run through a stub that puts cpu_t* in x19 and the eight guest registers in
+// w21..w28, where they stay while blocks jump to each other. Stubs around C calls write
+// them back to cpu_t (and reload them) as needed. The exit stub returns a jit_exit_t.
 //
 // Blocks are cached by linear address plus the code and stack segment sizes
 // they were translated for.
@@ -38,7 +35,8 @@ typedef enum {
 } jit_exit_t;
 
 typedef struct {
-    const uint32_t *code;   // generated ARM64 words
+    const uint32_t *code;   // generated ARM64 words (entered through a stub, not callable from C)
+    const uint32_t *stale;  // in there: stores the block's eip and leaves (used once it is invalidated)
     uint32_t nwords;
     uint32_t guest_insns;   // guest instructions translated into this block
     uint32_t guest_bytes;
@@ -86,6 +84,5 @@ int jit_recent_blocks(const jit_t *j, uint32_t *out, int max);
 void jit_set_smp(jit_t *j, bool on);
 // x87 data moves as ARM64 code (on by default; BEEMU_NO_X87_INLINE=1). Flushes the cache. For tests.
 void jit_set_x87_inline(jit_t *j, bool on);
-void jit_set_regcache(jit_t *j, bool on);          // guest registers in host registers within a block
 
 #endif

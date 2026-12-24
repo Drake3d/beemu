@@ -68,7 +68,7 @@ All compatibility work lives in the emulator, which emulates hardware BeOS alrea
                       port and `keys.c` key names / characters -> HID (plain C, see "Remote control"); `net_slirp.c` user-mode
                       networking through Homebrew's libslirp (optional at build time); `vmstore.c` saved
                       machines (plain C); `launcher_mac.m` the launcher window (AppKit, ARC, no nib)
-- `tests/`            `test_decode`, `test_mem`, `test_jit`, `test_flags`; `test_sys` (guest programs in
+- `tests/`            `test_decode`, `test_mem`, `test_jit`, `test_fuzz` (random programs), `test_flags`; `test_sys` (guest programs in
                       `tests/asm/*.asm`, nasm); `test_alu` + `ref_alu_x86` and `test_flags_x86` (Rosetta);
                       `test_control` (control port over loopback against a fake machine);
                       `test_devices` (fake clock; includes RTL8139 TX/RX/EEPROM/ring wrap, NE2000 PROM/TX/RX/ring wrap, G400 fills/blit/status/ROM overlap, APIC); `test_bios` (SeaBIOS end to end, also with 2/4/8 CPUs; idle-loop detection with `spin.asm`); `test_vmstore`
@@ -128,7 +128,7 @@ code-page invalidations, full flushes, chain links) and the hottest dispatcher e
 `BEEMU_NO_FASTMEM=1`, `BEEMU_NO_CHAIN=1`, `BEEMU_NO_INLINE_FLAGS=1`, `BEEMU_NO_JUMP_CACHE=1` turn off
 the inline memory path, block chaining, inline condition evaluation, the jump cache (to bisect a JIT
 bug); `BEEMU_NO_INLINE_ALU=1` (shifts/MUL), `BEEMU_NO_X87_INLINE=1` (x87 moves), `BEEMU_NO_X87_JIT=1`
-(x87 entry-point calls), `BEEMU_REGCACHE=1` (turns the guest register cache on), `BEEMU_NO_FPU_FAST=1` / `BEEMU_NO_FPU_NATIVE=1` (C fast paths / integer
+(x87 entry-point calls), `BEEMU_NO_INLINE_MORE=1`, `BEEMU_NO_FLAG_OPT=1`, `BEEMU_NO_SUPERBLOCKS=1` (see "How the JIT works"), `BEEMU_NO_FPU_FAST=1` / `BEEMU_NO_FPU_NATIVE=1` (C fast paths / integer
 arithmetic in them) do the same for the newer code; `BEEMU_STEP=1` translates one instruction per block;
 `BEEMU_TRACE=lo-hi` (hex linear addresses) prints each block's instruction and registers to stderr;
 `BEEMU_TRACE_INT=1` logs software interrupts; `BEEMU_TRACE_IDE=1` logs IDE commands, resets and
@@ -526,23 +526,24 @@ FMUL m32 (67M), FADDP (56M), FXCH (39M), FSTP m32 (38M), FADD/FSUB m32 (21M); co
   once made a good change look 15% slower). Compare builds interleaved, ideally the same binary with
   an environment switch, and check `uptime` first.
 
-**Guest register cache (2026-11-06, tried; off by default, `BEEMU_REGCACHE=1`).** Up to 4 guest
-GPRs per block in x25..x28 (`regcache_t` in jit.c; the frame now saves x25..x28, PROLOGUE_WORDS 7,
-EPILOGUE_W0_WORDS 7). Bindings only at instruction starts (`rc_bind_insn`: operands, address
-registers, ESP for stack ops, ECX/EAX/EDX implicit uses; LRU eviction), so a bound register is
-current on every path; all guest state is in cpu_t at block entry and exit (`rc_flush` in the
-epilogue, before chained and jump-cache exits). Around C calls: write back before callees that
-read registers or can fault (`reads_gprs`: all but h_cond, cpu_get_cf, cpu_flush_flags,
-fpu_jit_mem), reload after helper_exec and fpu_jit_reg (`writes_gprs`). 8/16-bit writes use BFI. A
-dropped instruction (ST_FAIL) restores the bindings with its code. Correct (all suites incl. ASan
-pass with it on; test_jit checks the cached code shape), but slower: interleaved in-guest runs,
-cache on vs off, bash `while [ $i -lt 10000 ]` loop 6.25/5.94 vs 5.94/5.73 s, warm `gcc -O2 -c`
-0.142/0.146 vs 0.133/0.135 s; teapot 32.3 vs 34.05 FPS (noise level). cpu_t loads hit L1 and stores
-forward, x86 blocks are short (every Jcc ends one), so a cached register is rarely reused before
-the write-back, and binding loads + write-backs + reloads around helper_exec cost more than they
-save. What might make it pay: look ahead over the block and bind only registers used twice or
-more, skip the load when the first access is a full write, and blocks that continue past Jcc
-(superblocks), so registers stay cached longer.
+**Faster translated code (2026-12-23).** Goal: one guest program runs faster. Before -> after, old and new
+builds running side by side (R5, 1 CPU, VESA, headless; Mac not idle):
+
+| what                                                        | before | after | gain |
+|-------------------------------------------------------------|--------|-------|------|
+| bash `while [ $i -lt 10000 ]` loop                          | 6.30 s | 3.01 s| 2.1x |
+| warm `gcc -O2 -c` of a one-line file                        | 0.092 s| 0.077 s| 1.2x |
+| GLTeapot, average of 5 readings                             | 30.2   | 45.1 FPS | 1.5x |
+| sort / CRC / calls / copy / strlen / matrix (bare loops)    |        |       | 4.6 / 3.1 / 1.5 / 2.4 / 5.3 / 2.1x |
+
+What did it (details in "How the JIT works"): guest registers permanently in ARM registers, slow paths moved behind
+the block, flags computed only when something reads them, compare + branch fused, blocks that go on past a Jcc,
+a shorter memory check; then, because half of the shell loop was C helpers (system calls: PUSHF/POPF, segment loads,
+CMPXCHG, BT, INT/IRET, PUSHA/POPA), those instructions inline (`tr_inline`), a dispatcher that looks in the jump cache
+first, and REP MOVS/STOS that copy a page's worth at a time. The register *cache* tried on 2026-11-06 (bindings per
+block, written back at its end) was slower and is gone. An x86 -> C helper round trip is what costs now: count
+`helper_exec` calls by `op` (temporary code) before optimizing anything else. Left there: MOV to segment registers,
+INT/IRET, RDTSC, MMX/SSE.
 Integer benchmark used (`ibench`): the keyboard path to a Terminal, then three
 `i=0; time while [ $i -lt 10000 ]; do i=$((i+1)); done` and three `time gcc -O2 -c /tmp/x.c`,
 screenshot at 172 s; run builds interleaved. It is much steadier than the teapot's FPS counter.
@@ -617,7 +618,7 @@ from the VGA ROM BAR (VBE detected through the Bochs dispi registers), text mode
 ATA controller probing, PS/2 keyboard init, then "No bootable device" (no disks yet). From reset to that
 point takes about 0.1 s of host time. Keyboard input reaches SeaBIOS (ESC opens its boot menu).
 
-Done and passing on the Mac (13 ctest suites, also clean under strict ASan + UBSan): IDE/ATAPI (`test_sys` "ide":
+Done and passing on the Mac (14 ctest suites, also clean under strict ASan + UBSan): IDE/ATAPI (`test_sys` "ide":
 43 in-guest checks covering IDENTIFY, PIO read/write, READ MULTIPLE, LBA48, errors, bus-master DMA,
 ATAPI INQUIRY/READ CAPACITY/READ(10)/REQUEST SENSE, ATAPI DMA; the image file must stay untouched),
 SDL3 window, CPU state,
@@ -636,22 +637,32 @@ protected mode at all four rings, with segmentation, IDT/IVT interrupts and exce
 inter-privilege stack switch via a 32-bit TSS), far transfers, IRET, I/O permission checks.
 
 How the JIT works (comments at the top of `core/jit.c`'s translation section have the details):
-- Block prologue saves x19..x24 and x30; `cpu_t*` lives in x19. w20..w24 hold values across helper
-  calls, w9..w12 are short-lived scratch. Every block exit runs the epilogue.
-- Inline: mov, ALU ops, inc/dec/not/neg, xchg, movzx/movsx, lea, push/pop, near call/ret/jmp, leave,
-  Jcc, LOOP/LOOPE/LOOPNE/JCXZ, SETcc, CMOVcc, flag-bit ops, SHL/SHR/SAR by an immediate or CL (all
-  sizes; a CL count of 0 branches around the whole thing and leaves the lazy op unknown), MUL/IMUL r/m32
-  and IMUL r32, r/m32 [, imm] (UMULL/SMULL; lazy flags `CC_OP_MUL32`: cc_src1 = overflow, so CF = OF
-  from it, SF/ZF/PF from the low half). `BEEMU_NO_INLINE_ALU=1` sends them back to `helper_exec`. Jcc/LOOP end the block with two exits;
-  conditions come from `cpu_eval_cond` (lazy flags).
+- Registers in generated code: x19 = `cpu_t*`, w21..w28 = EAX..EDI (`HOST(r)`), always, also from block to block.
+  `cpu_t.gpr` is current only outside generated code. x20 holds an address across calls; w17, w6, w7, w8 (`S_A`, `S_B`,
+  `S_R`, `S_X`) are operands, kept by the call stubs; w9, w10 are short-lived; x11 = fast-TLB addend, kept between the
+  read and the write of a read-modify-write (0: take the slow path).
+- Shared stubs at the start of the code buffer (`emit_stubs`): enter, exit (with or without storing eip), slow read and
+  write, helper call, C calls with (`stub_call_gpr`) and without (`stub_call`) the guest registers written back and
+  reloaded, `stub_flags` (EFLAGS in w0), the x87 cores. Blocks have no prologue. Slow paths go behind the block
+  (`cold_new` / `emit_cold`) and branch back.
+- Inline: mov, ALU ops, inc/dec/not/neg, xchg, movzx/movsx, lea, push/pop, near call/ret/jmp, leave, Jcc, LOOPxx/JCXZ,
+  SETcc, CMOVcc, flag-bit ops, SHL/SHR/SAR, MUL/IMUL 32 (`BEEMU_NO_INLINE_ALU=1` turns the last two off), and in
+  `tr_inline` (`BEEMU_NO_INLINE_MORE=1`) the 32-bit forms of BT*, DIV/IDIV, ROL/ROR, SHLD/SHRD (flags dead), CMPXCHG,
+  XADD (memory), PUSHA/POPA, PUSHF, POPF (CPL 0 only), CWDE/CDQ, BSWAP, MOV from CRn. Unusual cases branch to the C
+  version (`else_helper`), which must find nothing changed.
+- A block goes on past a Jcc (up to 8 side exits; `BEEMU_NO_SUPERBLOCKS=1`); the taken side leaves through cold code.
+- The block mode (part of the key) has MODE_FLAT when DS, ES and SS have base 0 (no base is added then; checked again
+  after an instruction in the block loads DS or ES) and MODE_CPL0.
+- Leaving for an interrupt: blocks test only `chain_budget`. `cpu_kick()` takes it away; **drive the interrupt line with
+  `cpu_set_intr()` and call `cpu_kick()` after setting `exit_request`**, or a running chain won't notice. The exits after
+  STI and POPF also look at `intr_line` (it may have been waiting for IF).
 - Everything else goes through `helper_exec(cpu, rec)` (`core/helpers.c`): the decoded instruction is
   copied into a record in a per-JIT arena. A nonzero return ends the block with that exit code.
   `helper_supports()` decides what goes there and which instructions must end the block (control
   transfers, mov to SS/CR0, popf, lmsw, ...).
-- Guest registers stay in `cpu_t`; 8/16-bit access uses LDRB/LDRH/STRB/STRH on the right byte.
 - Memory: generated code first checks the per-CPU fast TLB (`ftlb` in `cpu.h`, 1024 entries indexed
   by linear page, separate read/write x user/supervisor tags, host address = addend + linear). A hit
-  is a plain ARM64 load/store (~12 instructions); a miss or a page-crossing access calls
+  is a plain ARM64 load/store (~9 instructions; the tag is the page number of the access's last byte, `FTLB_NONE` = empty); a miss or a page-crossing access calls
   `h_read`/`h_write`, which go through `cpu_read_lin`/`cpu_write_lin` (MMU) and then refill the entry.
   Only RAM is ever in it (no MMIO), and write tags never cover ROM or pages holding translated code,
   so those writes always reach the bus and its code-write check. It is flushed with the MMU TLB (CR3,
@@ -659,8 +670,8 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
   its write tags for a page that becomes code. No segment limit checks yet.
 - Faults: helpers set `cpu->eip` to the instruction, then `cpu_fault()` delivers the exception and
   `longjmp`s to `jit_run`, abandoning the block. Inline memory accesses store the instruction's eip
-  before calling their helper. Fault during delivery = #DF; again = shutdown.
-- The block cache key is (physical address, CS base, EIP, code32, stack32, CPL==3); blocks never cross a
+  in their slow path. Fault during delivery = #DF; again = shutdown.
+- The block cache key is (physical address, CS base, EIP, mode: code32, stack32, CPL==3, flat, CPL 0); blocks never cross a
   4 KB page. CS:EIP is in the key because translations embed absolute eips (call return addresses,
   branch targets): BeOS maps shared add-on text into teams at different bases, and keying by physical
   address alone once ran a block translated at 0x8000A000 in Deskbar at 0xEA57B000, so `call next;
@@ -672,16 +683,18 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
 - Block chaining: direct jumps (jmp/call rel, both sides of jcc/loop, falling off a full block) to
   an eip in the block's own linear page end with a patchable slot; the dispatcher links it to the next
   block's body once seen. Each chained exit stores eip, decrements `cpu->chain_budget` (so jit_run's
-  block budget and time slices stay intact) and leaves when an interrupt is deliverable or a device set
-  `exit_request`. Same-page targets keep links valid in every address space; an invalidated block's
-  first body word becomes a jump to a shared exit stub, so stale links fall back to the dispatcher.
+  block budget and time slices stay intact) and leaves when it runs out or was taken away (`cpu_kick`). Same-page targets keep links valid in every address space; an invalidated block's
+  first word becomes a jump to its `stale` code (stores eip, leaves), so stale links fall back to the dispatcher.
 - Jump cache (`cpu->jc`, 4096 entries): `ret`, indirect jmp/call, and direct jumps to another page
   (which can't be linked permanently) hash the target's linear address and branch to the cached body
-  when lin and block mode match; misses return to the dispatcher, which fills the entry for every
-  block it finds. Cleared with the fast TLB (CR3/CR0/CR4 writes, memory-map changes), per page on
-  INVLPG, and on full flushes (bodies are reused). Entries for invalidated blocks are harmless (their
-  body jumps to the exit stub).
-- Inline flags: the translator tracks which lazy-flag op the last inline instruction set
+  when lin and block mode match; misses return to the dispatcher, which looks in the same
+  cache before hashing the physical address, and fills it. Cleared with the fast TLB (CR3/CR0/CR4 writes, memory-map changes), per page on
+  INVLPG, and on full flushes (bodies are reused). Entries for an invalidated block are cleared.
+- Dead flags: `flags_live` looks ahead; flags that a later register-only instruction overwrites, with only
+  register-only instructions in between, are not recorded (`BEEMU_NO_FLAG_OPT=1` turns this and the next off). After a
+  compare the ARM flags still describe the x86 ones (`c->nz`), so a Jcc/SETcc/CMOVcc that follows uses them directly;
+  any emitted call or flag-setting word clears `nz`.
+- Inline flags: otherwise the translator tracks which lazy-flag op the last inline instruction set
   (`ctx.cc_known`; C helpers and CLC/STC/CMC reset it). Jcc/SETcc/CMOVcc/LOOPcc then rebuild ARM
   flags with one CMP (SUB/CMP/NEG), CMN (ADD) or TST (logic ops; ZF/SF for anything) on the stored
   fields, narrow sizes shifted to bit 31, and CSET. INC/DEC/ADC/SBB get the old CF the same way.
@@ -693,12 +706,9 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
 ## Next steps (in order)
 1. No app tested so far hits an emulator bug (list under Status). Next candidates for speed: the
    common x87 forms are ARM64 code now (see "x87 speed"; the teapot no longer gains from x87 work);
-   the guest register cache was tried and is slower as built (see "Guest register cache": it would
-   need per-block lookahead and superblocks first); keeping flag operands in registers instead of
-   cpu_t, cheaper RDTSC. Measure with the in-guest integer benchmark, builds interleaved. Input leftovers: IntelliMouse wheel
+   segment loads, INT/IRET, RDTSC and MMX/SSE still go through C (see "Faster translated code"). Measure with the in-guest integer benchmark, builds interleaved. Input leftovers: IntelliMouse wheel
    (the mouse answers ID 0 to BeOS's 200/100/80 probe now), Mac ISO keyboard key swaps if needed.
-2. LEAVE still sets ESP before its pop, which can fault: make it restartable if a guest needs it. (XADD, POP to
-   memory, POPA and INS are; see "RenkuOS".)
+2. (Done: LEAVE is restartable; CMPXCHG's C version no longer changes the flags before a write that faults.)
 3. #MF for unmasked x87 exceptions.
 4. Haiku/RenkuOS leftovers: PAE (CR4.PAE still stops the machine), SSE3 and later, per-CPU host threads.
 5. Sound leftovers if wanted: OPL3 FM and MIDI on the SB16, ES1371/AC'97. Per-CPU host threads (the
@@ -710,6 +720,11 @@ How the JIT works (comments at the top of `core/jit.c`'s translation section hav
   inline asm on x86-64 (`test_flags`), and x86-64 reference programs run under Rosetta 2
   (`ref_alu_x86` feeds `test_alu`). To cover a new instruction form, add a line to
   `tests/alu_forms.h`. Compare only flags the manual defines (see `defined_flags()` in `test_alu.c`).
+- Changes to the translator: run `test_fuzz` (random programs through the optimizing JIT and through a plain one that
+  translates single instructions with everything off; all registers, flags and memory must agree, including after page
+  faults, #DE, and stores into the program's own code; also interrupt timing). The suite runs 4000 programs in seconds;
+  `test_fuzz 12000 SEED` in several processes for more (72,000 ran clean). It prints a reduced program on failure. Of 21
+  deliberate bugs in the translator it caught all 21, `test_jit` 4. Add new instructions to its `gen()`.
 - Guest-level tests: write them in `tests/asm/*.asm` with the `CHECK` macro from `check.inc`; add the
   program to the `foreach` in CMakeLists.txt and a `run_guest()` line in `test_sys.c` with the exact
   number of CHECKs it should run.

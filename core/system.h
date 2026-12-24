@@ -31,7 +31,7 @@ static inline uint8_t *cpu_fast_host(const cpu_t *c, uint32_t lin, int size, int
     if ((lin & 0xFFFu) + (uint32_t)size > 0x1000u) return NULL;
     uint32_t vpn = lin >> 12;
     const ftlb_entry_t *f = &c->ftlb[vpn & (FTLB_SIZE - 1)];
-    if (f->tag[((c->cpl == 3 && !c->sys_access) ? 2 : 0) + write] != vpn + 1) return NULL;
+    if (f->tag[((c->cpl == 3 && !c->sys_access) ? 2 : 0) + write] != vpn) return NULL;
     return (uint8_t *)(uintptr_t)(f->addend + lin);
 }
 
