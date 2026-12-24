@@ -141,6 +141,15 @@ typedef struct {
     uint16_t limit;
 } dtr_t;
 
+// While cpu_t.watch points to one of these, every guest store goes through cpu_write_lin, which notes what
+// was there before: has a stretch of code changed memory, all in all? (See cpu_spins in machine.c.)
+#define MEM_WATCH_MAX 32
+typedef struct {
+    uint32_t n;
+    bool     lost;            // too many stores, or one that is not to RAM: assume that memory changed
+    struct { uint32_t pa, old; int size; } w[MEM_WATCH_MAX];
+} mem_watch_t;
+
 // CPU models: what CPUID reports and which instructions exist.
 typedef enum {
     CPU_PENTIUM_III = 0,      // family 6 model 7: MMX, SSE, SYSENTER (the default)
@@ -215,6 +224,7 @@ typedef struct {
     // --- paging ---
     uint8_t  sys_access;      // nonzero: implicit supervisor accesses (descriptor tables, TSS,
                               // interrupt delivery) even at CPL 3
+    mem_watch_t *watch;       // normally NULL (see mem_watch_t); set by cpu_watch_writes
     tlb_entry_t tlb[TLB_SIZE];
     ftlb_entry_t ftlb[FTLB_SIZE];
     jc_entry_t   jc[JC_SIZE];

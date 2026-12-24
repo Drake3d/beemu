@@ -104,7 +104,7 @@ if(NASM)
     set(ASM_OUT ${CMAKE_BINARY_DIR}/asm)
     file(MAKE_DIRECTORY ${ASM_OUT})
     set(ASM_BINS "")
-    foreach(prog basic32 modes ide x87 paging legacy)
+    foreach(prog basic32 modes ide x87 paging legacy spin)
         set(src ${CMAKE_SOURCE_DIR}/tests/asm/${prog}.asm)
         add_custom_command(OUTPUT ${ASM_OUT}/${prog}.bin
             COMMAND ${NASM} -f bin -I ${CMAKE_SOURCE_DIR}/tests/asm/ -o ${ASM_OUT}/${prog}.bin ${src}
@@ -167,6 +167,10 @@ find_file(SEABIOS_BIN bios.bin PATHS ${CMAKE_SOURCE_DIR}/bios /opt/homebrew/shar
 find_file(SEAVGABIOS_BIN vgabios-stdvga.bin PATHS ${CMAKE_SOURCE_DIR}/bios /opt/homebrew/share/qemu /usr/local/share/qemu NO_DEFAULT_PATH)
 beemu_test(test_bios)
 target_compile_definitions(test_bios PRIVATE BIOS_PATH="${SEABIOS_BIN}" VGABIOS_PATH="${SEAVGABIOS_BIN}")
+if(NASM)
+    target_compile_definitions(test_bios PRIVATE SPIN_BIN="${ASM_OUT}/spin.bin")
+    add_dependencies(test_bios asm_progs)
+endif()
 add_test(NAME bios COMMAND test_bios)
 set_tests_properties(bios PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 

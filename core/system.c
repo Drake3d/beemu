@@ -50,6 +50,7 @@ void cpu_ftlb_fill(cpu_t *c, uint32_t lin, bool write)
     mem_bus_t *bus = c->mem;
     uint32_t vpn = lin >> 12, frame;
     bool user = user_mode(c);
+    if (c->watch) write = false;                             // stores must keep coming to cpu_write_lin
     if (c->cr0 & CR0_PG) {
         const tlb_entry_t *e = &c->tlb[vpn & (TLB_SIZE - 1)];
         if (e->vpn1 != vpn + 1) return;                      // e.g. evicted by a page-crossing access
@@ -172,6 +173,35 @@ uint32_t cpu_read_lin(cpu_t *c, uint32_t lin, int size)
     return v;
 }
 
+void cpu_watch_writes(cpu_t *c, mem_watch_t *w)
+{
+    c->watch = w;
+    if (!w) return;
+    w->n = 0;
+    w->lost = false;
+    for (int i = 0; i < FTLB_SIZE; i++) c->ftlb[i].tag[1] = c->ftlb[i].tag[3] = 0;
+}
+
+bool cpu_watch_unchanged(const cpu_t *c)
+{
+    const mem_watch_t *w = c->watch;
+    if (w->lost) return false;
+    for (uint32_t i = 0; i < w->n; i++)
+        if (mem_read(c->mem, w->w[i].pa, w->w[i].size) != w->w[i].old) return false;
+    return true;
+}
+
+// A store of size bytes at pa (within a page) is about to happen.
+static void watch_store(cpu_t *c, uint32_t pa, int size)
+{
+    mem_watch_t *w = c->watch;
+    for (uint32_t i = 0; i < w->n; i++) if (w->w[i].pa == pa && w->w[i].size == size) return;
+    if (w->n == MEM_WATCH_MAX || !c->mem->page_ptr[pa >> 12]) { w->lost = true; return; }
+    w->w[w->n].pa = pa;
+    w->w[w->n].size = size;
+    w->w[w->n++].old = mem_read(c->mem, pa, size);
+}
+
 void cpu_write_lin(cpu_t *c, uint32_t lin, uint32_t value, int size)
 {
     uint8_t *h = cpu_fast_host(c, lin, size, 1);
@@ -183,6 +213,7 @@ void cpu_write_lin(cpu_t *c, uint32_t lin, uint32_t value, int size)
     }
     if ((lin & 0xFFFu) + (uint32_t)size <= 0x1000u) {
         uint32_t pa = (c->cr0 & CR0_PG) ? translate(c, lin, ACC_WRITE) : lin;
+        if (c->watch) watch_store(c, pa, size);
         bool was = c->mem->code_written;
         c->mem->code_written = false;
         mem_write(c->mem, pa, value, size);
@@ -190,6 +221,7 @@ void cpu_write_lin(cpu_t *c, uint32_t lin, uint32_t value, int size)
         c->mem->code_written |= was;
         return;
     }
+    if (c->watch) c->watch->lost = true;                     // crosses a page: rare, not worth following
     if (!(c->cr0 & CR0_PG)) { mem_write(c->mem, lin, value, size); return; }
     // Crosses a page: both pages must be writable before any byte is written.
     uint32_t second = (lin | 0xFFFu) + 1;
