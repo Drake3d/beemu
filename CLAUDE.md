@@ -277,13 +277,24 @@ window loop needs. `quit` ends the loop like closing the window; `disk_close` no
 - moveto: on the G400, `machine_cursor_pos` reads the DAC cursor position (CURPOS - 64 = the cursor
   image's top-left). The image is placed at pointer - hot spot, so the first moveto pushes into the
   corner (pointer at 0,0: image at minus the hot spot) and keeps the hot spot; later movetos run a
-  closed loop straight from where the pointer is (both axes, packet = distance / last measured px per
-  count, wait until the cursor moved and was quiet 20 ms, or 150 ms; done when on target, within 1 px
-  after it stepped over the target 3 times, 4 packets in a row with no movement (edge), or 80 packets).
+  closed loop straight from where the pointer is (both axes; wait until the cursor moved and was quiet
+  20 ms, or 150 ms, and at least 100 ms since the last packet; done when on target, within 1 px after
+  it stepped over the target 3 times, 4 packets in a row with no movement (edge), or 80 packets).
   The corner trip on every move used to sweep the pointer across open menus and close submenus.
-  Dano accelerates much less than R5 (~2.9 px per count at 28 counts; R5 ~25), which made the R5 model
-  alone take ~30 packets per move; with the measured gain a cross-screen move takes ~0.65 s. Hot spot
-  caveat: it's the corner cursor's (the hand); over a text view (I-beam) the pointer lands a few px off.
+  If the pointer is hidden (BeOS hides it while typing) a 1-count nudge brings it back first.
+- Packet sizes (2026-12-24, `counts_for`): Dano's input_server (`DoMouseAcceleration`) scales each
+  move by its speed, counts over the time since the previous move event and over both axes, so the
+  same packet moves very different distances: 50 counts 55 px after a pause, the next 64 counts
+  301 px, a 44-count packet 456 px. Aiming with the last packet's px per count overshot by hundreds
+  of pixels, swept the pointer out of the open Applications submenu and BeOS closed it (it showed up
+  after the faster JIT changed the timing). Now packets are at least 100 ms apart (keeps the boost
+  small and repeatable), the most px per count each size class (1, 2-3, 4-7, ... 64-100) has ever
+  done is kept, and a packet is sized to go 85% of the way at that gain; an unmeasured size borrows
+  the next bigger measured class's gain, or the biggest measured one's scaled up with the size, or
+  R5's curve (~1.03 x (1 + 0.86 |d|) px per count) before any measurement. A move takes 1-3 s.
+  test_control has a fake pointer with that speed boost (the old rule overshot it by ~250 px).
+  Hot spot caveat: it's the corner cursor's (the hand); over a text view (I-beam) the pointer lands a
+  few px off.
 - VESA has no hardware cursor (BeOS draws it in the framebuffer), so moveto is open loop there
   (corner, then 1-count packets at 1.92 px: "approx"; Dano moves ~1.96 px per count, ~20 px off at
   x = 963). Finding the pointer by diffing frames could close that loop if ever needed.
@@ -291,7 +302,10 @@ window loop needs. `quit` ends the loop like closing the window; `disk_close` no
   status/screenshot at the desktop, moveto 963 12 lands on the pixel (fingertip checked in the PNG),
   click opens the Be menu, moveto through Applications to Terminal + click opens a Terminal, `type`
   runs `uname -a` there, `key alt+w` closes it, `quit` exits 0. Headless VESA: approx moveto + click
-  opens the Be menu. Not yet checked in a visible Metal window.
+  opens the Be menu. Not yet checked in a visible Metal window. Re-checked 2026-12-24 after the faster
+  JIT (Be menu -> Applications -> Terminal several times in a row, then typing, Alt+W, quit). Gotcha
+  for such scripts: closing the Be menu with two Escs leaves Deskbar so the next click on the logo only
+  closes it; close menus with a click on the desktop instead.
 
 **Apps checked (R5, headless, 2026-10-25).** A reliable launch path is keyboard-only: Enter (dismiss the
 network alert) at ~64 s, click the desktop, type `BeOS` + Alt+O, `apps` + Alt+O, `Terminal` + Alt+O, then
