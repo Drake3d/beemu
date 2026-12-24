@@ -1,6 +1,7 @@
 #include "machine.h"
 #include "cpu.h"
 #include "decode.h"
+#include "flags.h"
 #include "io.h"
 #include "jit.h"
 #include "mem.h"
@@ -755,22 +756,47 @@ static jit_exit_t run_cpu(machine_t *m, int i, uint64_t blocks)
     return x;
 }
 
+// Everything besides memory that a loop could make progress in.
+typedef struct {
+    uint32_t gpr[8], eflags, mxcsr;
+    uint16_t cw, sw, tw;
+    uint8_t  st[8][10], xmm[8][16];
+} loop_state_t;
+
+static void loop_state(const cpu_t *c, loop_state_t *s)
+{
+    memset(s, 0, sizeof *s);
+    memcpy(s->gpr, c->gpr, sizeof s->gpr);
+    s->eflags = cpu_calc_flags(c);
+    s->mxcsr = c->mxcsr;
+    s->cw = c->fpu_cw; s->sw = c->fpu_sw; s->tw = c->fpu_tw;
+    memcpy(s->st, c->st, sizeof s->st);
+    memcpy(s->xmm, c->xmm, sizeof s->xmm);
+}
+
 // Is the CPU in a loop that waits for memory to change (an idle loop without HLT, a spin lock)? Steps it
-// a few blocks; if it comes back to the same address with the same registers, it is going round in
-// circles. A loop that writes memory could be mistaken for one, which only makes its turns shorter.
+// a few blocks; if it comes back to the same address with the same registers (x87 and SSE too) and with
+// memory as it was, it is going round in circles: only another CPU, an interrupt or a device can end it.
+// All of that must be compared: a loop may count in memory or compute in FPU registers alone, and being
+// taken for idle makes it hundreds of times slower.
 static bool cpu_spins(machine_t *m, int i)
 {
     cpu_t *c = &m->cpus[i];
-    uint32_t eip = c->eip, reads = c->time_reads, gpr[8];
-    memcpy(gpr, c->gpr, sizeof gpr);
-    for (int k = 0; k < 8; k++) {
-        if (run_cpu(m, i, 1) != JIT_EXIT_LIMIT || m->stopped) return false;
-        if (c->eip == eip && !memcmp(gpr, c->gpr, sizeof gpr)) {
-            m->idle_loop[i] = (c->eflags & EFL_IF) && c->time_reads == reads;
-            return true;
-        }
+    uint32_t eip = c->eip, reads = c->time_reads;
+    loop_state_t before, now;
+    mem_watch_t watch;
+    bool spins = false;
+    loop_state(c, &before);
+    cpu_watch_writes(c, &watch);
+    for (int k = 0; k < 8 && !spins; k++) {
+        if (run_cpu(m, i, 1) != JIT_EXIT_LIMIT || m->stopped) break;
+        if (c->eip != eip || memcmp(before.gpr, c->gpr, sizeof before.gpr)) continue;
+        loop_state(c, &now);
+        spins = !memcmp(&before, &now, sizeof now) && cpu_watch_unchanged(c);
     }
-    return false;
+    cpu_watch_writes(c, NULL);
+    if (spins) m->idle_loop[i] = (c->eflags & EFL_IF) && c->time_reads == reads;
+    return spins;
 }
 
 static bool cpu_ready(const machine_t *m, int i)

@@ -71,7 +71,7 @@ All compatibility work lives in the emulator, which emulates hardware BeOS alrea
 - `tests/`            `test_decode`, `test_mem`, `test_jit`, `test_flags`; `test_sys` (guest programs in
                       `tests/asm/*.asm`, nasm); `test_alu` + `ref_alu_x86` and `test_flags_x86` (Rosetta);
                       `test_control` (control port over loopback against a fake machine);
-                      `test_devices` (fake clock; includes RTL8139 TX/RX/EEPROM/ring wrap, NE2000 PROM/TX/RX/ring wrap, G400 fills/blit/status/ROM overlap, APIC); `test_bios` (SeaBIOS end to end, also with 2/4/8 CPUs); `test_vmstore`
+                      `test_devices` (fake clock; includes RTL8139 TX/RX/EEPROM/ring wrap, NE2000 PROM/TX/RX/ring wrap, G400 fills/blit/status/ROM overlap, APIC); `test_bios` (SeaBIOS end to end, also with 2/4/8 CPUs; idle-loop detection with `spin.asm`); `test_vmstore`
 - `bios/`             optional local firmware: `bios.bin`, `vgabios-stdvga.bin` (looked up before Homebrew's)
 - `tools/beemu_ctl.py` control port client (command line and Python module)
 - `tools/bfs_read.py` read-only BeFS reader: list a directory or copy a file out of a raw image
@@ -598,7 +598,11 @@ the old machine exactly (no APIC at all).
 - Skips (in the `--wav` recording too): all guest CPUs share one thread in equal turns, so BeOS's real-time mixer got only
   its CPU's share while programs started on the others, and Dano's idle CPUs spin (no HLT). With 1 CPU BeOS's own
   priorities protect the mixer. Now a CPU found in a loop that changes nothing (`cpu_spins`) gets 16 blocks instead of
-  1000; if all are in idle loops the thread sleeps up to 0.2 ms (only with interrupts on and no RDTSC/IN in the loop: the
+  1000. "Nothing" is exact: after one round the integer, x87 and SSE registers, the flags and all memory written must be as
+  before (`cpu_watch_writes`: write tags dropped from the fast TLB, so every store reaches `cpu_write_lin`, which notes the old
+  value; stores off RAM or across a page count as changes). Comparing only the integer registers made loops that count in
+  memory or in FPU registers ~250 times slower with 2+ CPUs (`tests/asm/spin.asm`, run by `test_bios`, checks this and that a
+  real idle loop still lets the host sleep). Also: if all are in idle loops the thread sleeps up to 0.2 ms (only with interrupts on and no RDTSC/IN in the loop: the
   first version also slept in BeOS's `spin()` and booting crawled); and the address space that last put sound into the
   ES1370's buffer (`es1370_fed`, `sound_cr3`) gets 3 extra turns after each turn of the others. Gaps in the
   start-up sound with 4 CPUs: Dano 18 -> 0-1, R5 10-13 -> 0-1. The SB16 doesn't have the extra turns.
@@ -613,7 +617,7 @@ from the VGA ROM BAR (VBE detected through the Bochs dispi registers), text mode
 ATA controller probing, PS/2 keyboard init, then "No bootable device" (no disks yet). From reset to that
 point takes about 0.1 s of host time. Keyboard input reaches SeaBIOS (ESC opens its boot menu).
 
-Done and passing on the Mac (12 ctest suites, also clean under strict ASan + UBSan): IDE/ATAPI (`test_sys` "ide":
+Done and passing on the Mac (13 ctest suites, also clean under strict ASan + UBSan): IDE/ATAPI (`test_sys` "ide":
 43 in-guest checks covering IDENTIFY, PIO read/write, READ MULTIPLE, LBA48, errors, bus-master DMA,
 ATAPI INQUIRY/READ CAPACITY/READ(10)/REQUEST SENSE, ATAPI DMA; the image file must stay untouched),
 SDL3 window, CPU state,

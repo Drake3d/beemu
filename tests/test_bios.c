@@ -41,6 +41,58 @@ static bool run_until(machine_t *m, const char *needle, bool screen, double time
     return false;
 }
 
+#ifdef SPIN_BIN
+static double cpu_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+// Boots tests/asm/spin.asm. A loop that works must run at full speed (well under 1 ms here; it took
+// 90 ms and more when it was taken for an idle one), and a machine that only idles must let the host sleep.
+static void test_spin(machine_config_t cfg)
+{
+    static const char *loops[] = { "LOOP mem ", "LOOP x87 ", "LOOP sse " };
+    char path[] = "/tmp/beemu-spin-XXXXXX", err[256];
+    int fd = mkstemp(path);
+    FILE *f = fopen(SPIN_BIN, "rb");
+    uint8_t sector[512];
+    bool ok = fd >= 0 && f && fread(sector, 1, 512, f) == 512 && write(fd, sector, 512) == 512 && !ftruncate(fd, 16 << 20);
+    if (f) fclose(f);
+    if (fd >= 0) close(fd);
+    CHECK(ok, "spin boot disk written");
+    cfg.n_cpus = 2;
+    cfg.boot_menu = false;
+    cfg.drives[0].path = path;
+    double best[3] = { 1e9, 1e9, 1e9 }, load = 1;
+    for (int go = 0; ok && go < 3; go++) {            // the best of three: the host may be busy
+        g_log_len = 0; g_log[0] = 0;
+        machine_t *m = machine_create(&cfg, err, sizeof err);
+        if (!m) { CHECK(0, err); break; }
+        ok = run_until(m, "LOOP idle\n", false, 20.0);
+        CHECK(ok, "spin boot disk ran");
+        for (int i = 0; ok && i < 3; i++) {
+            const char *p = strstr(g_log, loops[i]);
+            double ms = p ? (double)strtoul(p + strlen(loops[i]), NULL, 16) / 1e6 : 1e9;
+            if (ms < best[i]) best[i] = ms;
+        }
+        if (ok) {
+            double t = now_s(), u = cpu_s();
+            machine_run(m, 200000000);
+            double l = (cpu_s() - u) / (now_s() - t);
+            if (l < load) load = l;
+        }
+        machine_destroy(m);
+    }
+    printf("20000 rounds counting in memory %.2f ms, x87 %.2f ms, SSE %.2f ms; idle loop: %.0f%% of a host CPU\n",
+           best[0], best[1], best[2], load * 100);
+    for (int i = 0; i < 3; i++) CHECK(best[i] < 30, "a loop that does work is not taken for an idle one");
+    CHECK(load < 0.5, "the host sleeps while the guest only goes round in an idle loop");
+    unlink(path);
+}
+#endif
+
 int main(void)
 {
     if (access(BIOS_PATH, R_OK) || access(VGABIOS_PATH, R_OK)) {
@@ -112,6 +164,9 @@ int main(void)
         machine_destroy(m);
     }
     cfg.n_cpus = 1;
+#ifdef SPIN_BIN
+    test_spin(cfg);
+#endif
 
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail ? 1 : 0;

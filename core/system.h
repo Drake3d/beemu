@@ -59,6 +59,11 @@ void     cpu_ftlb_fill(cpu_t *c, uint32_t lin, bool write);
 void     cpu_ftlb_flush(cpu_t *c);
 void     cpu_ftlb_drop_writes(cpu_t *c, uint32_t phys_page);
 
+// Record the guest's stores in *w from now on (w = NULL: stop). cpu_watch_unchanged: does every place
+// written since then hold its old value again?
+void     cpu_watch_writes(cpu_t *c, mem_watch_t *w);
+bool     cpu_watch_unchanged(const cpu_t *c);
+
 /* ---- stack, using the current SS (16- or 32-bit) ---- */
 void     cpu_push(cpu_t *c, uint32_t value, int size);
 uint32_t cpu_pop (cpu_t *c, int size);
