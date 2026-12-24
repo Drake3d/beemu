@@ -5,6 +5,7 @@
 #include "flags.h"
 #include "jit.h"
 #include "mem.h"
+#include "simd.h"
 #include "simd_vec.h"
 #include "system.h"
 #include <math.h>
@@ -37,6 +38,7 @@ int main(void)
     simd_vec_t v;
     long n = 0, bad = 0, flag_bad = 0;
     int form_bad[4][256][2] = { 0 };
+    static long runs[4][256][2], in_c[4][256][2];    // how often the C version did the work
     uint8_t last[9] = { 0 };
     while (fread(&v, sizeof v, 1, f) == 1) {
         uint8_t code[9];
@@ -51,7 +53,10 @@ int main(void)
         for (int i = 0; i < 2; i++) memcpy(c.st[i], &v.in.mm[i], 8);
         c.fpu_cw = 0x37F; c.fpu_sw = 0; c.mxcsr = v.in.mxcsr;
         mem_write_block(bus, A_MEM, (const uint8_t *)v.in.mem, 16);
+        uint64_t before = simd_c_runs;
         jit_exit_t x = jit_run(jit, &c, 4);
+        runs[v.prefix][v.op][v.memform]++;
+        in_c[v.prefix][v.op][v.memform] += (long)(simd_c_runs - before);
         simd_regs_t r;
         memset(&r, 0, sizeof r);
         memcpy(r.xmm[0], c.xmm[0], 16); memcpy(r.xmm[1], c.xmm[1], 16);
@@ -80,6 +85,16 @@ int main(void)
     }
     int rc = pclose(f);
     if (n == 0) { printf("reference did not run (%d): skipped\n", rc); return 77; }
+    // Every form with generated code must really have used it for a good part of its vectors.
+    long forms = 0, idle = 0;
+    for (int p = 0; p < 4; p++) for (int o = 0; o < 256; o++) for (int m = 0; m < 2; m++) {
+        long t = runs[p][o][m], k = in_c[p][o][m];
+        if (!t || k == t) continue;
+        forms++;
+        if (t - k < t / 8) { idle++; printf("op %02X prefix %d %s: only %ld of %ld in generated code\n", o, p, m ? "mem" : "reg", t - k, t); }
+    }
+    printf("%ld forms have generated code\n", forms);
+    if (forms < 330 || idle) { printf("FAIL: too little of it was tested\n"); bad++; }
     printf("%ld vectors, %ld wrong results, %ld wrong MXCSR flags\n", n, bad, flag_bad);
     return bad || flag_bad ? 1 : 0;
 #endif

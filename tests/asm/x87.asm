@@ -140,6 +140,31 @@ start:
     and ax, 0x00FF
     CHECK ax, 0
 
+    ; ---- the same with an MMX instruction as the next one ----
+    fninit
+    fldcw [w]
+    fld1
+    fldz
+    fdivp st1, st0
+    pxor mm0, mm0           ; #MF, then done
+    CHECK dword [mf_count], 2
+    pxor mm1, mm1
+    CHECK dword [mf_count], 2
+    emms
+
+    ; ---- MMX and x87 share their registers ----
+    fninit
+    mov eax, 0x11111111
+    mov ecx, 0x22222222
+    movd mm0, eax
+    movd mm1, ecx
+    fxch st1                ; TOP = 0: exchanges MM0 and MM1
+    movd eax, mm0
+    movd ecx, mm1
+    emms
+    CHECK eax, 0x22222222
+    CHECK ecx, 0x11111111
+
     ; ---- CR0.TS: #NM on the first FPU instruction, handler does CLTS ----
     mov eax, cr0
     or eax, 8

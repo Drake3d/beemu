@@ -74,6 +74,10 @@ int main(void)
     CHECK(a64_enc_stp_off(25, 26, A64_SP, 64) == 0xA9046BF9u, "stp x25,x26,[sp,#64]");
     CHECK(a64_enc_ldp_off(27, 28, A64_SP, 80) == 0xA94573FBu, "ldp x27,x28,[sp,#80]");
     CHECK(a64_enc_bl(-2)                      == 0x97FFFFFEu, "bl .-8");
+    {
+#include "a64_simd_words.h"
+        for (size_t i = 0; i < sizeof SIMD_WORDS / sizeof *SIMD_WORDS; i++) CHECK(SIMD_WORDS[i].got == SIMD_WORDS[i].want, SIMD_WORDS[i].text);
+    }
     CHECK(a64_enc_clz_x(5, 16)                == 0xDAC01205u, "clz x5,x16");
     CHECK(a64_enc_mul_x(17, 6, 8)             == 0x9B087CD1u, "mul x17,x6,x8");
     CHECK(a64_enc_umulh(16, 6, 8)             == 0x9BC87CD0u, "umulh x16,x6,x8");

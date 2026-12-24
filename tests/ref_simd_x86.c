@@ -15,11 +15,18 @@ int main(void) { return 77; }
 static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
 static uint64_t rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return g_rng; }
 
+static bool g_tame;                       // mostly ordinary values (what the generated code handles)
+
 static uint32_t f32(void)
 {
     static const uint32_t sp[] = { 0, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00001u, 0xFFC12345u, 0x7F800001u, 0xFFA00000u,
         1, 0x807FFFFFu, 0x00800000u, 0x80800000u, 0x7F7FFFFFu, 0x3F800000u, 0xBF800000u, 0x4F000000u, 0xCF000000u, 0x4EFFFFFFu, 0x3F000000u, 0x40200000u };
     uint32_t r = (uint32_t)rnd();
+    if (g_tame && rnd() % 32) {
+        if (rnd() % 8 == 0) return r & 0x80000000u;
+        if (rnd() % 8 == 0) return (r & 0x807FFFFFu) | (uint32_t)(1 + rnd() % 253) << 23;
+        return (r & 0x807FFFFFu & (rnd() % 3 ? ~0u : 0xFFF00000u)) | (uint32_t)(127 - 3 + rnd() % 8) << 23;
+    }
     switch (rnd() % 8) {
     case 0: case 1: return sp[r % (sizeof sp / sizeof *sp)];
     case 2:  return r;
@@ -34,6 +41,11 @@ static uint64_t f64(void)
         0xC1E0000000000000ull, 0x41E0000000000000ull, 0x41DFFFFFFFC00000ull, 0xC1E0000000100000ull, 0x3FE0000000000000ull, 0x4004000000000000ull,
         0x47EFFFFFF0000000ull, 0x380FFFFFFFFFFFFFull, 0x36A0000000000000ull };
     uint64_t r = rnd();
+    if (g_tame && rnd() % 32) {
+        if (rnd() % 8 == 0) return r & 1ull << 63;
+        if (rnd() % 8 == 0) return (r & 0x800FFFFFFFFFFFFFull) | (1 + rnd() % 2045) << 52;
+        return (r & 0x800FFFFFFFFFFFFFull & (rnd() % 3 ? ~0ull : 0xFFFF000000000000ull)) | (uint64_t)(1023 - 3 + rnd() % 8) << 52;
+    }
     switch (rnd() % 8) {
     case 0: case 1: return sp[r % (sizeof sp / sizeof *sp)];
     case 2:  return r;
@@ -100,12 +112,23 @@ int main(int argc, char **argv)
                     memcpy(page, t.code, n); page[n] = 0xC3;
 
                     int k1 = (int)(rnd() % 6), k2 = rnd() % 4 ? k1 : (int)(rnd() % 6);
+                    bool fp = (op >= 0x51 && op <= 0x5F) || op == 0xC2 || op == 0xE6 || (op >= 0x2A && op <= 0x2F);
+                    g_tame = fp && rnd() % 2;
+                    if (g_tame) k1 = k2 = (op == 0x5B || op == 0x5A ? p == 1 || (p == 3 && op == 0x5A) : p & 1) ? 5 : 3;
                     for (int i = 0; i < 2; i++) { t.in.xmm[0][i] = q(k1 == 2 ? 0 : k1); t.in.xmm[1][i] = i ? q(0) : q(k2); t.in.mem[i] = q(k2); }
                     if (k2 != 2) t.in.xmm[1][1] = q(k2); else if (rnd() & 1) t.in.xmm[1][1] = 0;
+                    if (op == 0x51 && g_tame) {                // square roots of positive numbers
+                        uint64_t m = p & 1 ? ~(1ull << 63) : 0x7FFFFFFF7FFFFFFFull;
+                        for (int i = 0; i < 2; i++) { t.in.xmm[1][i] &= m; t.in.mem[i] &= m; }
+                    }
                     t.in.mm[0] = q(k1 == 2 ? 0 : k1); t.in.mm[1] = q(k2);
                     if (rnd() % 6 == 0) { t.in.xmm[1][0] = t.in.xmm[0][0]; t.in.mem[0] = t.in.xmm[0][0]; }
                     t.in.eax = (uint32_t)rnd(); t.in.ecx = (uint32_t)q(rnd() & 1);
                     t.in.mxcsr = 0x1F80u | (uint32_t)(rnd() % 4) << 13 | (rnd() % 6 == 0 ? 0x8000u : 0) | (rnd() % 6 == 0 ? 0x40u : 0);
+                    // Usually as in a program that has been running for a while: defaults and PE already set (what
+                    // the generated code handles), sometimes other flags as well.
+                    if (rnd() % 4) t.in.mxcsr = rnd() % 3 ? 0x1FA0u : 0x1F80u;
+                    if (rnd() % 4 == 0) t.in.mxcsr |= (uint32_t)rnd() & 0x3Fu;
 
                     _Alignas(16) simd_regs_t r = t.in;
                     uint64_t fl, rcx = form ? (uint64_t)(uintptr_t)r.mem : r.ecx;

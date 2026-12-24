@@ -2,7 +2,7 @@
 // translates one instruction at a time with every optimization off (the C helpers and the simple
 // code, which test_alu checks against real x86). Registers, flags and all memory must agree at the
 // end. The programs have forward branches inside a loop, calls, a page that faults and is mapped by
-// a #PF handler (so every faulting instruction must restart exactly), #DE, segments with a base,
+// a #PF handler (so every faulting instruction must restart exactly), #DE, #GP, MMX and SSE, segments with a base,
 // REP string operations and stores into their own code. A failing program is reduced and printed.
 //   test_fuzz [programs [first seed]]
 #include "cpu.h"
@@ -11,6 +11,7 @@
 #include "io.h"
 #include "jit.h"
 #include "mem.h"
+#include "simd.h"
 #include "system.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,13 +114,62 @@ static int size(void) { return below(3) ? 4 : below(2) ? 1 : 2; }
 static uint32_t w(int s) { return s != 1; }
 static void immz(int s) { if (s == 4) { u->imm = u->n; b4(value()); } else if (s == 2) { b1(rnd()); b1(rnd()); } else b1(rnd()); }
 
+// An MMX, SSE or SSE2 instruction with random registers or a memory operand.
+static void simd(void)
+{
+    static const uint8_t pre[4] = { 0, 0x66, 0xF3, 0xF2 };
+    if (below(9) == 0) {                                                            // x87 in between
+        static const uint8_t f[] = { 0xE8, 0xEE, 0xC9, 0xC0, 0xE0 };                // fld1 fldz fxch fld fchs
+        if (below(3) == 0) { b1(0x0F); b1(0x77); }                                  // emms
+        if (below(3) == 0) { b1(0xD9); b1(0xC8u | below(8)); }                      // fxch st(i)
+        else if (below(4)) { b1(0xD9); b1(f[below(5)]); } else { b1(0xDD); b1(0xD8); }   // fstp st0
+        return;
+    }
+    static cpu_t pm;
+    pm.model = CPU_PENTIUM_M;
+    uint32_t p, op;
+    insn_t t = { .op = OP_SIMD };
+    do {
+        p = below(4); op = 0x10 + below(0xEF);
+        if (below(3) == 0) op = 0x51 + below(15);
+        t.opcode = (uint16_t)(0x0F00 | op); t.opsz66 = p == 1; t.rep = p == 2 ? 1 : p == 3 ? 2 : 0;
+    } while (!simd_opcode((uint8_t)op) || op == 0xAE || op == 0xF0 || op == 0xF7 || !simd_allowed(&pm, &t));
+    bool mmx = p == 0 && ((op >= 0x60 && op <= 0x7F) || op == 0xC4 || op == 0xC5 || op >= 0xD1), shift = op >= 0x71 && op <= 0x73;
+    bool reg_only = shift || op == 0x50 || op == 0xC5 || op == 0xD7 || (op == 0xD6 && p > 1) || op == 0x77;
+    bool mem_only = op == 0x13 || op == 0x17 || op == 0x2B || op == 0xE7 || op == 0xC3 || ((op == 0x12 || op == 0x16) && p == 1);
+    bool imm = (op >= 0x70 && op <= 0x73) || op == 0xC2 || (op >= 0xC4 && op <= 0xC6);
+    bool m = mem_only || (!reg_only && below(2));
+    bool any = mmx || (p >= 2 && op != 0x5B && op != 0x70 && !(op == 0xE6 && p == 3)) || (op >= 0x10 && op <= 0x13) || op == 0x16 || op == 0x17 || op == 0x7E || op == 0x6E || op == 0xD6 ||
+               op == 0xC3 || op == 0xC4 || (op == 0x5A && p == 0) || ((op == 0x2A || op == 0x2C || op == 0x2D) && p == 0) || op == 0x2A ||
+               op == 0x2E || op == 0x2F;                                            // no alignment needed
+    int r = (int)below(8), e = (int)below(8);
+    if (op == 0x50 || op == 0xC5 || op == 0xD7 || ((op == 0x2C || op == 0x2D) && p >= 2)) r = reg();    // to a general register
+    if (op == 0x7E && p != 2) e = reg();
+    if (shift) { static const uint8_t g[] = { 2, 4, 6, 3, 7 }; r = g[below(op == 0x73 && p == 1 ? 5 : 3)]; if (op == 0x73 && r == 4) r = 2; }
+    ea_t a = { 0 };
+    if (m && any) a = ea();
+    else if (m) {
+        a.disp = below(6) ? DATA + (below(0x300) & ~15u) : TRAP + (below(0x40) & ~15u);
+        if (below(12) == 0) { b1(0xC7); b1(5); b4(VARS); u->next32 = u->n; b4(0); a.disp += 1 + below(15); }     // #GP
+    }
+    if (p) b1(pre[p]);
+    b1(0x0F); b1(op);
+    if (op == 0x77) return;
+    if (m) modrm_mem(r, a); else b1(0xC0u | (uint32_t)r << 3 | (uint32_t)e);
+    if (imm) b1(shift ? below(70) : rnd());
+    if ((op == 0x2E || op == 0x2F) && below(4))
+        for (int i = 0; i < 2; i++) { b1(0x0F); b1(0x90u | below(16)); b1(0xC0u | (uint32_t)REGS[below(4)]); }   // setcc
+}
+
 static void gen(void)
 {
     u = &U[nu++];
     *u = (unit_t){ .jump = -1, .next32 = -1, .smc = -1, .imm = -1 };
     int s = size(), k = (int)below(8), r = s == 1 ? (int)below(8) : reg();
     bool m = below(2);
-    switch (below(44)) {
+    switch (below(60)) {
+    case 44: case 45: case 46: case 47: case 48: case 49: case 50: case 51:
+    case 52: case 53: case 54: case 55: case 56: case 57: case 58: case 59: simd(); break;
     case 0: case 1: case 2: rm((uint32_t)k << 3 | w(s), r, s, m); break;            // alu r/m, r
     case 3: case 4:         rm((uint32_t)k << 3 | 2 | w(s), r, s, m); break;        // alu r, r/m
     case 5: case 6: rm(0x80 | w(s), k, s, m); immz(s); break;
@@ -284,10 +334,17 @@ static void layout(void)
 typedef struct { mem_bus_t *bus; uint8_t *ram; jit_t *jit; cpu_t cpu; } mach_t;
 static mach_t A, B;
 static uint8_t init_ram[RAM_SIZE];
-static uint32_t init_gpr[8];
+static uint32_t init_gpr[8], init_xmm[8][4], init_mm[8][2], init_mxcsr;
 
 static void wr4(uint32_t a, uint32_t v) { memcpy(init_ram + a, &v, 4); }
 static void gate(int v, uint32_t h) { wr4(IDT + 8u * (uint32_t)v, 8u << 16 | (h & 0xFFFFu)); wr4(IDT + 8u * (uint32_t)v + 4, (h & 0xFFFF0000u) | 0x8E00u); }
+
+static uint32_t number(bool dbl, int i)                             // one dword of a float or double
+{
+    if (below(12) == 0) return value();
+    if (!dbl) return below(8) ? (rnd() & 0x807FFFFFu) | (124 + below(8)) << 23 : 0;
+    return i & 1 ? (rnd() & 0x800FFFFFu) | (1020 + below(8)) << 20 : below(2) ? rnd() : 0;
+}
 
 static void new_state(void)
 {
@@ -305,9 +362,18 @@ static void new_state(void)
     memcpy(init_ram + HND + 0x40, pf, sizeof pf);
     gate(EXC_DE, HND);
     gate(EXC_PF, HND + 0x40);
+    static const uint8_t gp[] = { 0x83, 0xC4, 0x04 };              // drop the error code, then as #DE
+    memcpy(init_ram + HND + 0xC0, gp, sizeof gp);
+    memcpy(init_ram + HND + 0xC0 + sizeof gp, de, sizeof de);
+    gate(EXC_GP, HND + 0xC0);
     wr4(VARS + 4, 6);
     for (uint32_t a = DATA; a < STACK + 0x1000; a += 4) wr4(a, value());
     for (int r = 0; r < 8; r++) init_gpr[r] = value();
+    // Vector registers and some of the memory hold ordinary numbers, singles or doubles.
+    for (int r = 0; r < 8; r++) for (int i = 0; i < 4; i++) init_xmm[r][i] = number(r & 1, i);
+    for (int r = 0; r < 8; r++) for (int i = 0; i < 2; i++) init_mm[r][i] = value();
+    for (uint32_t a = DATA; a < DATA + 0x200; a += 4) wr4(a, number(a >> 5 & 1, (int)(a >> 2)));
+    init_mxcsr = below(4) ? 0x1FA0u : below(2) ? 0x1F80u : 0x1F80u | below(4) << 13 | below(2) << 15 | below(2) << 6;
 }
 
 static bool irq_pending;
@@ -334,6 +400,12 @@ static jit_exit_t run(mach_t *m, bool slices)
     c->idtr.base = IDT; c->idtr.limit = 0x7FF;
     c->cr3 = PD;
     c->cr0 |= CR0_PE | CR0_PG | CR0_WP;
+    c->model = CPU_PENTIUM_M;
+    c->cr4 = 0x600;                                                 // OSFXSR, OSXMMEXCPT
+    c->fpu_cw = 0x37F;
+    c->mxcsr = init_mxcsr;
+    memcpy(c->xmm, init_xmm, sizeof init_xmm);
+    for (int r = 0; r < 8; r++) memcpy(c->st[r], init_mm[r], 8);
     c->eflags = 2;
     memcpy(c->gpr, init_gpr, sizeof init_gpr);
     c->eip = CODE;
@@ -354,11 +426,21 @@ static bool same(bool say)
     jit_exit_t xa = run(&A, true), xb = run(&B, false);
     uint32_t fa = cpu_calc_flags(&A.cpu), fb = cpu_calc_flags(&B.cpu);
     bool ok = xa == xb && A.cpu.eip == B.cpu.eip && fa == fb && A.cpu.cr2 == B.cpu.cr2 &&
-              !memcmp(A.cpu.gpr, B.cpu.gpr, sizeof A.cpu.gpr) && !memcmp(A.ram, B.ram, RAM_SIZE);
+              !memcmp(A.cpu.gpr, B.cpu.gpr, sizeof A.cpu.gpr) && !memcmp(A.ram, B.ram, RAM_SIZE) &&
+              !memcmp(A.cpu.xmm, B.cpu.xmm, sizeof A.cpu.xmm) && !memcmp(A.cpu.st, B.cpu.st, sizeof A.cpu.st) && A.cpu.mxcsr == B.cpu.mxcsr &&
+              A.cpu.fpu_sw == B.cpu.fpu_sw && A.cpu.fpu_tw == B.cpu.fpu_tw;
     if (ok || !say) return ok;
     printf("  exit %d / %d, eip %08x / %08x, flags %06x / %06x (optimized / plain)\n", xa, xb, A.cpu.eip, B.cpu.eip, fa, fb);
     for (int r = 0; r < 8; r++)
         if (A.cpu.gpr[r] != B.cpu.gpr[r]) printf("  r%d %08x / %08x\n", r, A.cpu.gpr[r], B.cpu.gpr[r]);
+    for (int r = 0; r < 8; r++) {
+        uint64_t x[2], y[2];
+        memcpy(x, A.cpu.xmm[r], 16); memcpy(y, B.cpu.xmm[r], 16);
+        if (x[0] != y[0] || x[1] != y[1]) printf("  xmm%d %016llx%016llx / %016llx%016llx\n", r, (unsigned long long)x[1], (unsigned long long)x[0], (unsigned long long)y[1], (unsigned long long)y[0]);
+        if (memcmp(A.cpu.st[r], B.cpu.st[r], 10)) { memcpy(x, A.cpu.st[r], 8); memcpy(y, B.cpu.st[r], 8); printf("  mm%d %016llx / %016llx (or the exponent)\n", r, (unsigned long long)x[0], (unsigned long long)y[0]); }
+    }
+    if (A.cpu.mxcsr != B.cpu.mxcsr || A.cpu.fpu_sw != B.cpu.fpu_sw || A.cpu.fpu_tw != B.cpu.fpu_tw)
+        printf("  mxcsr %04x / %04x, x87 status %04x / %04x, tags %04x / %04x\n", A.cpu.mxcsr, B.cpu.mxcsr, A.cpu.fpu_sw, B.cpu.fpu_sw, A.cpu.fpu_tw, B.cpu.fpu_tw);
     int shown = 0;
     for (uint32_t a = 0; a < RAM_SIZE && shown < 6; a++)
         if (A.ram[a] != B.ram[a]) { printf("  [%05x] %02x / %02x\n", a, A.ram[a], B.ram[a]); shown++; }
@@ -455,7 +537,8 @@ int main(int argc, char **argv)
     return 77;
 #else
     static const char *const OFF[] = { "BEEMU_NO_INLINE_MORE", "BEEMU_NO_FLAG_OPT", "BEEMU_NO_SUPERBLOCKS", "BEEMU_NO_FASTMEM",
-                                       "BEEMU_NO_JUMP_CACHE", "BEEMU_NO_INLINE_FLAGS", "BEEMU_NO_INLINE_ALU", "BEEMU_NO_CHAIN" };
+                                       "BEEMU_NO_JUMP_CACHE", "BEEMU_NO_INLINE_FLAGS", "BEEMU_NO_INLINE_ALU", "BEEMU_NO_CHAIN",
+                                       "BEEMU_NO_INLINE_SIMD" };
     long n = argc > 1 ? atol(argv[1]) : 4000, bad = 0, halted = 0;
     uint64_t seed = argc > 2 ? strtoull(argv[2], NULL, 0) : 1;
     ports = io_create();

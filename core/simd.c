@@ -594,12 +594,25 @@ static void group_ae(cpu_t *c, const insn_t *in, uint32_t lin)
 /* Dispatch                                                            */
 /* ------------------------------------------------------------------ */
 
+static int prefix_of(const insn_t *in)
+{
+    return in->rep == 1 ? P_F3 : in->rep == 2 ? P_F2 : in->opsz66 ? P_66 : P_NONE;
+}
+
+bool simd_allowed(const cpu_t *c, const insn_t *in)
+{
+    int k = kind_of((uint8_t)in->opcode, prefix_of(in));
+    return k != K_BAD && (k != K_SSE2 || c->model >= CPU_PENTIUM_M);
+}
+
+uint64_t simd_c_runs;
+
 uint32_t simd_exec(cpu_t *c, const insn_t *in, uint32_t lin)
 {
+    simd_c_runs++;
     uint8_t op = (uint8_t)in->opcode;
-    int p = in->rep == 1 ? P_F3 : in->rep == 2 ? P_F2 : in->opsz66 ? P_66 : P_NONE;
-    int k = kind_of(op, p);
-    if (k == K_BAD || (k == K_SSE2 && c->model < CPU_PENTIUM_M)) cpu_fault(c, EXC_UD, 0);
+    int p = prefix_of(in);
+    if (!simd_allowed(c, in)) cpu_fault(c, EXC_UD, 0);
     if (op == 0xAE) { group_ae(c, in, lin); return 0; }
     if (op == 0xC3) {                                   // MOVNTI: an integer store
         if (in->mod == 3) cpu_fault(c, EXC_UD, 0);
