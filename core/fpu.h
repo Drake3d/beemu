@@ -24,6 +24,9 @@ uint32_t fpu_exec(cpu_t *c, const insn_t *in, uint32_t lin);
 // FWAIT: #NM / #MF checks only.
 void     fpu_wait(cpu_t *c);
 void     fpu_init(cpu_t *c);            // FNINIT state
+// The x87 part (bytes 0-23 and 32-159) of the FXSAVE image.
+void     fpu_fxsave(cpu_t *c, uint8_t b[288]);
+void     fpu_fxrstor(cpu_t *c, const uint8_t b[288]);
 // Integer fast paths for loads/stores/int conversions with all exceptions masked (on by default;
 // BEEMU_NO_FPU_FAST=1 turns them off). Tests switch them to compare against the general code.
 void     fpu_set_fast_paths(bool on);

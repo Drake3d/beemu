@@ -202,18 +202,16 @@ int main(void)
     CHECK(jit_blocks_translated(jit) == before, "cache hit does not retranslate");
 
     // unsupported / invalid instructions end the block with eip at the culprit
-    static const uint8_t BAD16[] = { 0x0F, 0x6F, 0xC1 };          // movq mm0,mm1 (MMX: not emulated yet)
-    static const uint8_t BADMEM[] = { 0x0F, 0x28, 0xC1 };         // movaps xmm0,xmm1 (SSE)
+    static const uint8_t LOCKBAD[] = { 0xF0, 0x89, 0xC8 };        // lock mov eax,ecx
+    static const uint8_t PAE[] = { 0x0F, 0x22, 0xE0, 0xF4 };      // mov cr4,eax (PAE is not emulated); hlt
     static const uint8_t UD2[] = { 0x0F, 0x0B };
-    mem_write_block(bus, 0x2000, BAD16, sizeof BAD16);
-    mem_write_block(bus, 0x2100, BADMEM, sizeof BADMEM);
+    mem_write_block(bus, 0x2000, LOCKBAD, sizeof LOCKBAD);
+    mem_write_block(bus, 0x2100, PAE, sizeof PAE);
     mem_write_block(bus, 0x2200, UD2, sizeof UD2);
     jit_block_info bu;
     cpu.eip = 0x2000;
-    CHECK(jit_get_block(jit, &cpu, &bu), "translate unsupported");
-    CHECK(bu.exit == JIT_EXIT_UNSUPPORTED && bu.guest_insns == 0 && bu.end_eip == 0x2000, "MMX unsupported at 0x2000");
-    cpu.eip = 0x2100;
-    CHECK(jit_get_block(jit, &cpu, &bu) && bu.exit == JIT_EXIT_UNSUPPORTED && bu.end_eip == 0x2100, "SSE unsupported");
+    CHECK(jit_get_block(jit, &cpu, &bu), "translate lock mov");
+    CHECK(bu.exit == JIT_EXIT_INVALID && bu.guest_insns == 0 && bu.end_eip == 0x2000, "lock mov invalid at 0x2000");
     cpu.eip = 0x2200;
     CHECK(jit_get_block(jit, &cpu, &bu) && bu.exit == JIT_EXIT_INVALID && bu.end_eip == 0x2200, "ud2 invalid");
 
@@ -292,8 +290,9 @@ int main(void)
     CHECK(cpu.cc_op == CC_OP_SUB32 && cpu.cc_dst == 0 && cpu.cc_src1 == 7 && cpu.cc_src2 == 7, "cmp lazy flags");
     CHECK((cpu.eflags & EFL_IF) && (cpu.eflags & EFL_DF), "sti and std set bits");
 
-    // stops cleanly on an unsupported instruction
+    // stops cleanly on something not emulated
     setup_cpu(&cpu, 0x2100);
+    cpu.gpr[R_EAX] = CR4_PAE;
     x = jit_run(jit, &cpu, 10);
     CHECK(x == JIT_EXIT_UNSUPPORTED && cpu.eip == 0x2100, "run stops at unsupported insn");
 
@@ -395,14 +394,6 @@ int main(void)
     CHECK(cpu.gpr[R_ECX] == 0xFFFFFFF9u, "carry: sbb with CF then not");
     CHECK(cpu.cc_op == CC_OP_EFLAGS, "carry: cmc materialized flags");
     CHECK(!(cpu.eflags & EFL_CF) && (cpu.eflags & EFL_SF) && !(cpu.eflags & EFL_ZF), "carry: flags after neg + cmc");
-
-    // a failing instruction emits no code: the block stops cleanly before it
-    static const uint8_t P_STOP[] = {
-        0xB8, 0x01, 0x00, 0x00, 0x00,        // mov eax,1
-        0xDB, 0x08,                          // fisttp dword [eax] (SSE3: not on a Pentium III, stops at run time)
-    };
-    x = run_prog(jit, bus, &cpu, 0x6300, P_STOP, sizeof P_STOP);
-    CHECK(x == JIT_EXIT_UNSUPPORTED && cpu.eip == 0x6305 && cpu.gpr[R_EAX] == 1, "stop before fisttp");
 
     // real mode: 16-bit code, [bx+si+disp] addressing with DS base, 16-bit stack
     static const uint8_t P_REAL[] = {

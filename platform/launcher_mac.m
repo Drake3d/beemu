@@ -51,7 +51,7 @@ enum { N_RAM = sizeof RAM_SIZES / sizeof RAM_SIZES[0] };
 @implementation BMEditor {
     vm_config_t _vm;
     NSTextField *_name, *_hda, *_cd, *_note;
-    NSPopUpButton *_boot, *_ram, *_cpus, *_video, *_sound, *_nic;
+    NSPopUpButton *_boot, *_ram, *_cpu, *_cpus, *_video, *_sound, *_nic;
     NSButton *_writable, *_clearHda, *_clearCd;
     NSMutableArray<NSNumber *> *_ramValues;
 }
@@ -100,7 +100,8 @@ enum { N_RAM = sizeof RAM_SIZES / sizeof RAM_SIZES[0] };
     _cpus.target = self;
     _cpus.action = @selector(update:);
 
-    _video = popup(@[ @"VESA (standard)", @"Matrox G400 (R5's g400 driver)" ], vm->video);
+    _cpu = popup(@[ @"Pentium III (MMX, SSE)", @"Pentium M (adds SSE2)" ], vm->cpu);
+    _video = popup(@[ @"VESA (standard)", @"Matrox G400 (R5, Dano, Haiku)" ], vm->video);
     _sound = popup(@[ @"Ensoniq ES1370 (AudioPCI)", @"Sound Blaster 16 PnP (R5 only)", @"None" ], vm->sound);
     _nic = popup(@[ @"RTL8139 + NE2000 PCI (both)", @"RealTek RTL8139", @"NE2000 PCI (RTL8029)", @"None" ], vm->nic);
 
@@ -118,6 +119,7 @@ enum { N_RAM = sizeof RAM_SIZES / sizeof RAM_SIZES[0] };
         @[ label(@"CD-ROM:"), cdRow ],
         @[ label(@"Start from:"), _boot ],
         @[ label(@"Memory:"), _ram ],
+        @[ label(@"Processor:"), _cpu ],
         @[ label(@"Processors:"), _cpus ],
         @[ label(@"Video card:"), _video ],
         @[ label(@"Sound card:"), _sound ],
@@ -238,6 +240,7 @@ enum { N_RAM = sizeof RAM_SIZES / sizeof RAM_SIZES[0] };
     copy_str(_vm.name, sizeof _vm.name, name);
     _vm.boot_cd = _boot.indexOfSelectedItem == 1;
     _vm.ram_mb = _ramValues[(NSUInteger)_ram.indexOfSelectedItem].intValue;
+    _vm.cpu = (int)_cpu.indexOfSelectedItem;
     _vm.cpus = (int)_cpus.indexOfSelectedItem + 1;
     _vm.video = (int)_video.indexOfSelectedItem;
     _vm.sound = (int)_sound.indexOfSelectedItem;
@@ -361,6 +364,7 @@ static NSString *detail(const vm_config_t *vm)
     if (vm->cdrom[0]) [parts addObject:[NSString stringWithFormat:@"CD %@", S(vm->cdrom).lastPathComponent]];
     [parts addObject:[NSString stringWithFormat:@"%d MB", vm->ram_mb]];
     [parts addObject:vm->cpus == 1 ? @"1 CPU" : [NSString stringWithFormat:@"%d CPUs", vm->cpus]];
+    if (vm->cpu == VM_CPU_PENTIUM_M) [parts addObject:@"Pentium M"];
     [parts addObject:vm->video == VM_VIDEO_G400 ? @"G400" : @"VESA"];
     [parts addObject:vm->sound == VM_SOUND_SB16 ? @"SB16" : vm->sound == VM_SOUND_NONE ? @"no sound" : @"ES1370"];
     if (vm->writable) [parts addObject:@"saves to disk"];

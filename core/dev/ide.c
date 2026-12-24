@@ -68,6 +68,9 @@ static void reset_dev(ide_dev_t *d)
     d->multiple = 0;
     d->cur_heads = d->heads;
     d->cur_spt = d->spt;
+    // Ultra DMA 5 is selected, as a real BIOS (and QEMU) leaves it: Haiku only uses DMA when exactly
+    // one mode is, and doesn't select one itself.
+    d->dma_mode = 0x45;
     d->sense_key = d->asc = d->ascq = 0;
 }
 
@@ -634,7 +637,8 @@ static void exec_cmd(ide_channel_t *ch, uint8_t cmd)
         pio_start_in(ch, d, 512);
         return;
     case 0xEF:                                     // SET FEATURES
-        if (ch->feature == 0x03) d->dma_mode = ch->count;
+        // Transfer mode: 0x20+n multiword DMA, 0x40+n Ultra DMA. PIO modes leave the DMA mode alone.
+        if (ch->feature == 0x03 && ch->count >= 0x20) d->dma_mode = ch->count;
         finish_ok(ch, d, true);
         return;
     case 0xF8: case 0x27: {                        // READ NATIVE MAX ADDRESS (EXT)

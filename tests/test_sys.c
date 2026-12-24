@@ -33,7 +33,7 @@ static void tdev_write(void *opaque, uint16_t port, uint32_t v, int size)
     tdev_t *t = opaque;
     switch (port) {
     case 0xE0: t->done = 1; break;
-    case 0xE1: t->fails++; printf("  guest check failed at line %u\n", v); break;
+    case 0xE1: t->fails++; printf("  guest check %d failed (line %u of the source or of its macro)\n", t->checks + 1, v); break;
     case 0xE2: t->checks++; break;
     case 0xE3: t->echo = v; break;
     }
@@ -197,9 +197,10 @@ int main(void)
 #if defined(__aarch64__)
     run_guest("basic32", 0x10000, true, 104);   // = CHECK lines in the .asm
     run_guest("modes", 0x7C00, false, 25);      // 26 lines, the last is unreachable
-    run_guest_with("ide", 0x10000, true, 45, ide_setup, ide_after);   // = CHECK lines
+    run_guest_with("ide", 0x10000, true, 47, ide_setup, ide_after);   // = CHECK lines
     run_guest("x87", 0x10000, true, 33);      // = CHECK lines
-    run_guest("paging", 0x10000, true, 27);   // = CHECK lines
+    run_guest("paging", 0x10000, true, 38);   // = CHECK lines
+    run_guest("legacy", 0x10000, true, 70);   // = CHECKs run
 
     // Triple fault: no usable IDT, so INT3 -> #GP -> #DF -> shutdown.
     {

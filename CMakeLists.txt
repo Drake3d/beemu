@@ -33,7 +33,7 @@ target_compile_options(softfloat PRIVATE -O2 -w)     # upstream code: keep its w
 # ---- emulator core: CPU, JIT, system architecture, machine and devices (no SDL) ----
 add_library(beemu_core STATIC
     core/cpu.c core/decode.c core/mem.c core/jit.c core/flags.c core/helpers.c core/system.c
-    core/io.c core/fpu.c core/fpu_math.c
+    core/io.c core/fpu.c core/simd.c core/fpu_math.c
     core/machine.c
     core/dev/pic.c core/dev/pit.c core/dev/cmos.c core/dev/ps2.c core/dev/pci.c core/dev/fwcfg.c core/dev/rtl8139.c core/dev/g400.c core/dev/ne2k.c core/dev/es1370.c core/dev/dma.c core/dev/sb16.c core/dev/apic.c
     core/dev/vga.c core/dev/disk.c core/dev/ide.c)
@@ -104,7 +104,7 @@ if(NASM)
     set(ASM_OUT ${CMAKE_BINARY_DIR}/asm)
     file(MAKE_DIRECTORY ${ASM_OUT})
     set(ASM_BINS "")
-    foreach(prog basic32 modes ide x87 paging)
+    foreach(prog basic32 modes ide x87 paging legacy)
         set(src ${CMAKE_SOURCE_DIR}/tests/asm/${prog}.asm)
         add_custom_command(OUTPUT ${ASM_OUT}/${prog}.bin
             COMMAND ${NASM} -f bin -I ${CMAKE_SOURCE_DIR}/tests/asm/ -o ${ASM_OUT}/${prog}.bin ${src}
@@ -142,6 +142,15 @@ if(ROSETTA_RC EQUAL 0)
     add_dependencies(test_x87 ref_x87_x86)
     add_test(NAME x87_vs_x86 COMMAND test_x87)
     set_tests_properties(x87_vs_x86 PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(ref_simd_x86 tests/ref_simd_x86.c)
+    set_target_properties(ref_simd_x86 PROPERTIES OSX_ARCHITECTURES x86_64)
+    target_compile_options(ref_simd_x86 PRIVATE -Wall -Wextra -mno-red-zone -O1)
+    beemu_test(test_simd)
+    target_compile_definitions(test_simd PRIVATE REF_SIMD="$<TARGET_FILE:ref_simd_x86>")
+    add_dependencies(test_simd ref_simd_x86)
+    add_test(NAME simd_vs_x86 COMMAND test_simd)
+    set_tests_properties(simd_vs_x86 PROPERTIES SKIP_RETURN_CODE 77)
 
     # The lazy-flags randomized cross-check (x86-64 only) also runs this way.
     add_executable(test_flags_x86 tests/test_flags.c core/flags.c)

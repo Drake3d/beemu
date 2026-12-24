@@ -714,8 +714,64 @@ void cpu_iret(cpu_t *c, int opsize)
 }
 
 /* ------------------------------------------------------------------ */
+/* SYSENTER / SYSEXIT                                                  */
+/* ------------------------------------------------------------------ */
+
+// Flat segments with fixed attributes; the descriptor tables are not read.
+static void flat_seg(seg_t *s, uint16_t sel, uint32_t type, uint32_t dpl)
+{
+    s->selector = sel; s->base = 0; s->limit = 0xFFFFFFFFu;
+    s->flags = SEG_G | SEG_DB | SEG_P | SEG_S | dpl << 13 | type << 8;
+}
+
+void cpu_sysenter(cpu_t *c)
+{
+    uint16_t cs = (uint16_t)(c->sysenter_cs & 0xFFFCu);
+    if (!cpu_pmode(c) || !cs) cpu_fault(c, EXC_GP, 0);
+    c->eflags &= ~(EFL_VM | EFL_IF);
+    c->cpl = 0;
+    flat_seg(&c->seg[S_CS], cs, 0xB, 0);
+    flat_seg(&c->seg[S_SS], (uint16_t)(cs + 8), 0x3, 0);
+    c->gpr[R_ESP] = c->sysenter_esp;
+    c->eip = c->sysenter_eip;
+}
+
+void cpu_sysexit(cpu_t *c)
+{
+    uint16_t cs = (uint16_t)(c->sysenter_cs & 0xFFFCu);
+    if (!cpu_pmode(c) || !cs || c->cpl) cpu_fault(c, EXC_GP, 0);
+    flat_seg(&c->seg[S_CS], (uint16_t)((cs + 16) | 3), 0xB, 3);
+    flat_seg(&c->seg[S_SS], (uint16_t)((cs + 24) | 3), 0x3, 3);
+    c->cpl = 3;
+    c->gpr[R_ESP] = c->gpr[R_ECX];
+    c->eip = c->gpr[R_EDX];
+}
+
+/* ------------------------------------------------------------------ */
 /* LDT / task register                                                 */
 /* ------------------------------------------------------------------ */
+
+bool cpu_desc_query(cpu_t *c, int op, uint16_t sel, uint32_t *out)
+{
+    desc_t d;
+    if (SEL_IDX(sel) == 0 || !fetch_desc(c, sel, &d)) return false;
+    uint32_t type = SEG_TYPE(d.hi), dpl = SEG_DPL(d.hi), rpl = sel & 3u;
+    bool code = D_CODE(d.hi), conf = code && D_CONFORMING(d.hi);
+    if (!conf && (dpl < c->cpl || dpl < rpl)) return false;
+    switch (op) {
+    case 0x02:                                         // LAR: any segment, TSS, LDT, call and task gates
+        if (!(d.hi & SEG_S) && !(type >= 1 && type <= 5) && type != 9 && type != 11 && type != 12) return false;
+        *out = d.hi & 0x00F0FF00u;
+        return true;
+    case 0x03:                                         // LSL: things that have a limit
+        if (!(d.hi & SEG_S) && !(type >= 1 && type <= 3) && type != 9 && type != 11) return false;
+        *out = (d.lo & 0xFFFFu) | (d.hi & 0xF0000u);
+        if (d.hi & SEG_G) *out = *out << 12 | 0xFFFu;
+        return true;
+    case 4: return (d.hi & SEG_S) && (!code || D_RW(d.hi));
+    default: return (d.hi & SEG_S) && !code && D_RW(d.hi);
+    }
+}
 
 void cpu_lldt(cpu_t *c, uint16_t sel)
 {
@@ -867,15 +923,17 @@ void cpu_wrmsr(cpu_t *c)
     }
 }
 
-// Pentium III (Katmai, family 6 model 7). Only features that are actually
-// emulated are advertised; MMX, FXSR, SSE, APIC, MTRR, SEP get
-// switched on as they are implemented.
+// Pentium III (Katmai, family 6 model 7), or Pentium M (Banias, family 6 model 9), which adds SSE2.
+// Only features that are actually emulated are advertised (no MTRR, PAT, PAE, machine check).
 #define CPUID_FEATURES ((1u << 0) /*FPU*/ | (1u << 3) /*PSE*/ | (1u << 4) /*TSC*/ | (1u << 5) /*MSR*/ | \
-                        (1u << 8) /*CX8*/ | (1u << 13) /*PGE*/ | (1u << 15) /*CMOV*/)
+                        (1u << 8) /*CX8*/ | (1u << 11) /*SEP*/ | (1u << 13) /*PGE*/ | (1u << 15) /*CMOV*/ | \
+                        (1u << 23) /*MMX*/ | (1u << 24) /*FXSR*/ | (1u << 25) /*SSE*/)
+#define CPUID_PENTIUM_M ((1u << 19) /*CLFSH*/ | (1u << 26) /*SSE2*/)
 
 void cpu_cpuid(cpu_t *c)
 {
     uint32_t leaf = c->gpr[R_EAX], a = 0, b = 0, cc = 0, d = 0;
+    bool pm = c->model >= CPU_PENTIUM_M;
     if (leaf > 2) leaf = 2;                     // Intel: out-of-range leaves return the highest one
     switch (leaf) {
     case 0:
@@ -883,9 +941,10 @@ void cpu_cpuid(cpu_t *c)
         b = 0x756E6547u; d = 0x49656E69u; cc = 0x6C65746Eu;   // "GenuineIntel"
         break;
     case 1:
-        a = 0x0673u;                                         // family 6, model 7, stepping 3
-        b = (uint32_t)c->apic_id << 24;
-        d = CPUID_FEATURES | (c->has_apic && (c->apic_base & 0x800u) ? 1u << 9 : 0);   // APIC (multiprocessor machines)
+        a = pm ? 0x0695u : 0x0673u;                          // family 6, model 9 stepping 5 / model 7 stepping 3
+        b = (uint32_t)c->apic_id << 24 | (pm ? 8u << 8 : 0);  // CLFLUSH line: 8 quadwords
+        d = CPUID_FEATURES | (pm ? CPUID_PENTIUM_M : 0) |
+            (c->has_apic && (c->apic_base & 0x800u) ? 1u << 9 : 0);   // APIC (multiprocessor machines)
         break;
     default:
         a = 0x03020101u; d = 0x0C040843u;                    // cache descriptors (512 KB L2)

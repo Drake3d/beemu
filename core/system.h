@@ -20,7 +20,7 @@
 enum {
     EXC_DE = 0, EXC_DB = 1, EXC_BP = 3, EXC_OF = 4, EXC_BR = 5, EXC_UD = 6, EXC_NM = 7,
     EXC_DF = 8, EXC_TS = 10, EXC_NP = 11, EXC_SS = 12, EXC_GP = 13, EXC_PF = 14,
-    EXC_MF = 16, EXC_AC = 17,
+    EXC_MF = 16, EXC_AC = 17, EXC_XF = 19,
 };
 
 // The fast TLB lookup (also used inline by generated code): host address of a guest access that
@@ -81,6 +81,12 @@ void cpu_far_jmp (cpu_t *c, uint16_t sel, uint32_t off, int opsize);
 void cpu_far_call(cpu_t *c, uint16_t sel, uint32_t off, int opsize, uint32_t ret_eip);
 void cpu_far_ret (cpu_t *c, int opsize, uint16_t imm);
 void cpu_iret    (cpu_t *c, int opsize);
+void cpu_sysenter(cpu_t *c);
+void cpu_sysexit (cpu_t *c);
+
+// LAR LSL VERR VERW (op = 0x02, 0x03, 4, 5): may the current privilege use the selector that way?
+// LAR/LSL also store the access rights or the limit in *out.
+bool cpu_desc_query(cpu_t *c, int op, uint16_t sel, uint32_t *out);
 
 void cpu_lldt(cpu_t *c, uint16_t sel);
 void cpu_ltr (cpu_t *c, uint16_t sel);

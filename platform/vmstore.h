@@ -8,6 +8,7 @@
 #include <stddef.h>
 
 enum { VM_VIDEO_VESA = 0, VM_VIDEO_G400 = 1 };
+enum { VM_CPU_PENTIUM3 = 0, VM_CPU_PENTIUM_M = 1 };
 enum { VM_SOUND_ES1370 = 0, VM_SOUND_SB16 = 1, VM_SOUND_NONE = 2 };
 enum { VM_NIC_BOTH = 0, VM_NIC_RTL8139 = 1, VM_NIC_NE2K = 2, VM_NIC_NONE = 3 };
 
@@ -18,6 +19,7 @@ typedef struct {
     bool boot_cd;            // boot from the CD first
     int  ram_mb;             // 16 .. 3072
     int  cpus;               // 1 .. 8
+    int  cpu;                // VM_CPU_*: the Pentium M adds SSE2
     int  video, sound, nic;  // VM_VIDEO_*, VM_SOUND_*, VM_NIC_*
     bool writable;           // keep guest writes in the disk image
     int  control_port;       // live remote control on 127.0.0.1 (--control), 0 = off

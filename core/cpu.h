@@ -141,6 +141,12 @@ typedef struct {
     uint16_t limit;
 } dtr_t;
 
+// CPU models: what CPUID reports and which instructions exist.
+typedef enum {
+    CPU_PENTIUM_III = 0,      // family 6 model 7: MMX, SSE, SYSENTER (the default)
+    CPU_PENTIUM_M,            // family 6 model 9: also SSE2, CLFLUSH
+} cpu_model_t;
+
 typedef struct {
     // --- core registers ---
     uint32_t gpr[8];
@@ -182,6 +188,7 @@ typedef struct {
     // --- MSRs ---
     int64_t  tsc_offset;      // guest TSC = host nanoseconds + tsc_offset
     uint32_t apic_base;       // IA32_APIC_BASE (low dword)
+    uint8_t  model;           // cpu_model_t (kept across cpu_reset)
     bool     has_apic;        // local APIC present (multiprocessor machines): CPUID reports it
     uint32_t sysenter_cs, sysenter_esp, sysenter_eip;
     uint32_t perf_sel[2];     // P6 PerfEvtSel0/1 (MSR 0x186/0x187)

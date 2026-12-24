@@ -861,7 +861,7 @@ static void rc_bind_insn(ctx_t *c, const insn_t *in)
         if (ops[i]->kind == OPK_REG) rc_bind(c, gpr_of(ops[i]->reg, ops[i]->size));
         if (ops[i]->kind == OPK_MEM) mem = true;
     }
-    if (in->op == OP_FPU && in->mod != 3) mem = true;
+    if ((in->op == OP_FPU || in->op == OP_SIMD) && in->mod != 3) mem = true;
     if (mem || in->op == OP_LEA) {
         if (in->mem.base >= 0) rc_bind(c, in->mem.base);
         if (in->mem.index >= 0) rc_bind(c, in->mem.index);
@@ -1147,8 +1147,13 @@ static step_t tr_pop(ctx_t *c, const insn_t *in)
 {
     if (in->dst.kind != OPK_REG && in->dst.kind != OPK_MEM) return ST_FAIL;   // pop sreg: 2b
     pop_reg(c, S_A, in->opsize);
-    if (in->dst.kind == OPK_MEM) emit_ea(c, in, S_EA, true);   // address uses the new ESP
-    return store_op(c, &in->dst, S_A) ? ST_NEXT : ST_FAIL;
+    if (in->dst.kind != OPK_MEM) return store_op(c, &in->dst, S_A) ? ST_NEXT : ST_FAIL;
+    // The address uses the new ESP, but the write can fault: keep the old ESP until it is done.
+    emit_ea(c, in, S_EA, true);
+    adjust_sp(c, 0u - (uint32_t)in->opsize);
+    if (!store_op(c, &in->dst, S_A)) return ST_FAIL;
+    adjust_sp(c, (uint32_t)in->opsize);
+    return ST_NEXT;
 }
 
 static uint32_t next_eip(const ctx_t *c, const insn_t *in, uint32_t delta)
@@ -2433,6 +2438,7 @@ jit_exit_t jit_run(jit_t *j, cpu_t *cpu, uint64_t max_blocks)
     cpu->delivering = 0;
     // Faults raised by helpers are delivered and then longjmp here, abandoning
     // the block that was running (see system.h).
+    uint32_t retried = 0;            // linear address + 1 of an instruction retranslated after a missing page
     if (setjmp(cpu->fault_jmp)) {
         chain_slot = NULL;
         if (cpu->stop) {
@@ -2505,6 +2511,20 @@ jit_exit_t jit_run(jit_t *j, cpu_t *cpu, uint64_t max_blocks)
             chain_lin = cpu->seg[S_CS].base + cpu->eip;
             chain_mode = block_mode(cpu);
             chain_gen = j->flush_gen;
+        }
+        if (x == JIT_EXIT_INVALID) {
+            // eip is on something the translator could not use. Either its last bytes are on a page that
+            // isn't there (raises #PF; once the page is, the cached block is out of date), or it is not
+            // an instruction: #UD.
+            uint8_t ib[X86_MAX_INSN_LEN];
+            insn_t in;
+            uint32_t at = cpu->seg[S_CS].base + cpu->eip;
+            size_t got = cpu_fetch(cpu, at, ib, sizeof ib, false);
+            int len = decode_insn(ib, got, cpu_code32(cpu), &in);
+            if (len == 0 && got < sizeof ib) cpu_fetch(cpu, at, ib, sizeof ib, true);
+            if (len && in.op != OP_INVALID && retried != at + 1) { retried = at + 1; jit_flush(j); continue; }
+            if (cpu->idtr.limit < (cpu_pmode(cpu) ? 8u : 4u) * EXC_UD + 3) return x;    // nothing to handle it
+            cpu_fault(cpu, EXC_UD, 0);
         }
         if (x != JIT_EXIT_OK) return x;
     }

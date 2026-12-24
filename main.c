@@ -21,6 +21,7 @@
 // --headless runs without a window for the given time, then prints the text
 // screen (handy for tests and quick checks).
 #include "machine.h"
+#include "cpu.h"
 #include "platform.h"
 #include "png.h"
 #include "clock.h"
@@ -33,6 +34,7 @@
 #ifdef BEEMU_HAVE_SLIRP
 #include "net_slirp.h"
 #endif
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -246,6 +248,7 @@ static void apply_vm(const vm_config_t *vm, machine_config_t *cfg)
     cfg->boot = vm->boot_cd ? 'd' : 'c';
     cfg->ram_mb = (uint32_t)vm->ram_mb;
     cfg->n_cpus = vm->cpus;
+    cfg->cpu_model = vm->cpu == VM_CPU_PENTIUM_M ? CPU_PENTIUM_M : CPU_PENTIUM_III;
     cfg->video = vm->video == VM_VIDEO_G400 ? MACHINE_VIDEO_G400 : MACHINE_VIDEO_STD;
     cfg->sound = vm->sound == VM_SOUND_SB16 ? MACHINE_SOUND_SB16 : vm->sound == VM_SOUND_NONE ? MACHINE_SOUND_NONE
                                                                                               : MACHINE_SOUND_ES1370;
@@ -265,6 +268,7 @@ static void vm_from_cfg(const machine_config_t *cfg, const char *name, vm_config
     vm->boot_cd = cfg->boot == 'd';
     vm->ram_mb = (int)cfg->ram_mb;
     vm->cpus = cfg->n_cpus;
+    vm->cpu = cfg->cpu_model == CPU_PENTIUM_M ? VM_CPU_PENTIUM_M : VM_CPU_PENTIUM3;
     vm->video = cfg->video == MACHINE_VIDEO_G400 ? VM_VIDEO_G400 : VM_VIDEO_VESA;
     vm->sound = cfg->sound == MACHINE_SOUND_SB16 ? VM_SOUND_SB16 : cfg->sound == MACHINE_SOUND_NONE ? VM_SOUND_NONE
                                                                                                     : VM_SOUND_ES1370;
@@ -314,7 +318,8 @@ static void migrate_last_disk(const char *support)
 static void usage(void)
 {
     fprintf(stderr, "usage: beemu [--hda|--hdb|--hdc|--hdd FILE] [--cdrom FILE] [--boot c|d] [--writable]\n"
-                    "             [--bios FILE] [--vgabios FILE] [--ram MB] [--cpus 1-8] [--headless SECONDS [--screenshot FILE.png]]\n"
+                    "             [--bios FILE] [--vgabios FILE] [--ram MB] [--cpu pentium3|pentium-m] [--cpus 1-8]\n"
+                    "             [--headless SECONDS [--screenshot FILE.png]]\n"
                     "             [--nic both|rtl8139|ne2k|none] [--video std|g400] [--sound es1370|sb16|none] [--wav FILE.wav]\n"
                     "             [--net user|none] [--mac 52:54:00:12:34:56]\n"
                     "             [--hostfwd [tcp|udp:]HOSTPORT:GUESTPORT]...\n"
@@ -324,6 +329,9 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
+    // Writing to a connection whose other end is gone (a forwarded port, libslirp) must fail with
+    // EPIPE, not kill the whole machine.
+    signal(SIGPIPE, SIG_IGN);
     machine_config_t cfg = { .ram_mb = 64, .n_cpus = 1 };
     double headless = 0;
     const char *screenshot = NULL, *script = NULL;
@@ -384,6 +392,10 @@ int main(int argc, char **argv)
             cfg.n_cpus = n;
             i++;
         }
+        else if (!strcmp(a, "--cpu") && v && (!strcmp(v, "pentium3") || !strcmp(v, "pentium-m"))) {
+            cfg.cpu_model = !strcmp(v, "pentium-m") ? CPU_PENTIUM_M : CPU_PENTIUM_III;
+            i++;
+        }
         else if (!strcmp(a, "--sound") && v && (!strcmp(v, "es1370") || !strcmp(v, "sb16") || !strcmp(v, "none"))) {
             cfg.sound = !strcmp(v, "none") ? MACHINE_SOUND_NONE : !strcmp(v, "sb16") ? MACHINE_SOUND_SB16 : MACHINE_SOUND_ES1370;
             i++;
@@ -427,6 +439,7 @@ int main(int argc, char **argv)
                    x->hda[0] && x->cdrom[0] ? " + " : "", x->cdrom[0] ? "CD " : "", x->cdrom, x->boot_cd ? "cd" : "disk",
                    x->ram_mb, x->cpus, x->cpus == 1 ? "" : "s", vid[x->video], snd[x->sound], nic[x->nic],
                    x->writable ? ", writable" : "");
+            if (x->cpu == VM_CPU_PENTIUM_M) printf("    Pentium M\n");
             if (x->control_port) printf("    control port %d\n", x->control_port);
         }
         return 0;

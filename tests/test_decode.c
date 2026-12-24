@@ -72,11 +72,11 @@ int main(void)
     T32(0, "bswap edx",             0x0F, 0xCA);
     T32(0, "mov [fs:0x0], eax",     0x64, 0x89, 0x05, 0x00, 0x00, 0x00, 0x00);
 
-    // ---- valid-but-unsupported opcodes must still have the right length ----
+    // ---- MMX/SSE decode to one operation; the length must be right ----
     T32(0, "fpu",                   0xD9, 0xEE);                 // fldz (x87 escape, interpreted by the helper)
     T32(0, "fpu [ss:ebp+0x8]",      0xDD, 0x45, 0x08);           // fld qword [ebp+8]
-    T32(0, "unsupported",           0x0F, 0x6F, 0xC1);           // movq mm0, mm1
-    T32(0, "unsupported",           0x0F, 0x70, 0xC1, 0x1B);     // pshufw (has imm8)
+    T32(0, "simd",                  0x0F, 0x6F, 0xC1);           // movq mm0, mm1
+    T32(0, "simd",                  0x0F, 0x70, 0xC1, 0x1B);     // pshufw (has imm8)
 
     // ---- truncated input must return 0 ----
     {

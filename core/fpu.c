@@ -910,6 +910,30 @@ static uint32_t load_env(cpu_t *c, const insn_t *in, uint32_t a)
     return (uint32_t)(7 * n);
 }
 
+void fpu_fxsave(cpu_t *c, uint8_t b[288])
+{
+    memset(b, 0, 288);
+    uint8_t tags = 0;                                 // one bit per physical register: 1 = not empty
+    for (int p = 0; p < 8; p++) if (ptag(c, p) != TAG_EMPTY) tags |= (uint8_t)(1u << p);
+    uint16_t op = c->fpu_op & 0x7FF;
+    memcpy(b, &c->fpu_cw, 2); memcpy(b + 2, &c->fpu_sw, 2); b[4] = tags; memcpy(b + 6, &op, 2);
+    memcpy(b + 8, &c->fpu_ip, 4);  memcpy(b + 12, &c->fpu_cs, 2);
+    memcpy(b + 16, &c->fpu_dp, 4); memcpy(b + 20, &c->fpu_ds, 2);
+    for (int i = 0; i < 8; i++) memcpy(b + 32 + 16 * i, c->st[phys(c, i)], 10);     // ST(0) first
+}
+
+void fpu_fxrstor(cpu_t *c, const uint8_t b[288])
+{
+    memcpy(&c->fpu_cw, b, 2); memcpy(&c->fpu_sw, b + 2, 2); memcpy(&c->fpu_op, b + 6, 2);
+    c->fpu_op &= 0x7FF;
+    memcpy(&c->fpu_ip, b + 8, 4);  memcpy(&c->fpu_cs, b + 12, 2);
+    memcpy(&c->fpu_dp, b + 16, 4); memcpy(&c->fpu_ds, b + 20, 2);
+    for (int i = 0; i < 8; i++) memcpy(c->st[phys(c, i)], b + 32 + 16 * i, 10);
+    for (int p = 0; p < 8; p++) set_ptag(c, p, (b[4] >> p) & 1 ? tag_of(preg(c, p)) : TAG_EMPTY);
+    if (c->fpu_sw & ~c->fpu_cw & 0x3F) c->fpu_sw |= SW_ES | SW_B;
+    else c->fpu_sw &= (uint16_t)~(SW_ES | SW_B);
+}
+
 /* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
 /* ------------------------------------------------------------------ */

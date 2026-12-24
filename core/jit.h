@@ -30,7 +30,7 @@ typedef enum {
     JIT_EXIT_OK,            // block finished normally, keep going
     JIT_EXIT_HALT,          // HLT executed
     JIT_EXIT_UNSUPPORTED,   // valid x86 not emulated yet (eip = that insn)
-    JIT_EXIT_INVALID,       // illegal opcode (eip = that insn); #UD delivery comes later
+    JIT_EXIT_INVALID,       // illegal opcode (eip = that insn); jit_run raises #UD if the IDT has room for it
     JIT_EXIT_LIMIT,         // jit_run hit its block budget
     JIT_EXIT_NO_HOST,       // built for a non-ARM64 host: translation only, no execution
     JIT_EXIT_SHUTDOWN,      // triple fault: the CPU shut down

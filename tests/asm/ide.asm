@@ -25,6 +25,8 @@ start:
     CHECK word [buf], 0x0040
     CHECK dword [buf + 120], 2048       ; words 60-61: sectors
     CHECK dword [buf + 54], 'EBME'      ; model "BEEMU ...", bytes swapped within each word
+    CHECK word [buf + 176], 0x203F      ; word 88: Ultra DMA 0-5, mode 5 selected at power-on
+    CHECK word [buf + 126], 0x0007      ; word 63: no multiword DMA mode selected as well
     call status
     CHECK al, 0x50
     mov dx, BM + 2                      ; the bus-master Interrupt bit follows INTRQ even without DMA

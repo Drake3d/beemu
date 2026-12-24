@@ -56,6 +56,11 @@ int main(void)
     // Control port: written only when set, kept, and dropped when out of range.
     vm_defaults(&a);
     vm_format(&a, text, sizeof text);
+    a.cpu = VM_CPU_PENTIUM_M;
+    vm_format(&a, text, sizeof text);
+    CHECK(strstr(text, "cpu = pentium-m\n") && vm_parse(text, &b) && b.cpu == VM_CPU_PENTIUM_M, "processor round trip");
+    a.cpu = VM_CPU_PENTIUM3;
+    vm_format(&a, text, sizeof text);
     CHECK(!strstr(text, "control_port") && a.control_port == 0, "no control port by default");
     a.control_port = 5555;
     vm_format(&a, text, sizeof text);

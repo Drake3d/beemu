@@ -1,6 +1,7 @@
 #include "helpers.h"
 #include "flags.h"
 #include "fpu.h"
+#include "simd.h"
 #include "io.h"
 #include "jit.h"
 #include "system.h"
@@ -350,8 +351,10 @@ static void do_xadd(hx_t *h)
     const insn_t *in = h->in;
     int size = in->dst.size;
     uint32_t d = op_rd(h, &in->dst), s = op_rd(h, &in->src), r = (d + s) & msk(size);
-    op_wr(h, &in->src, d);
-    op_wr(h, &in->dst, r);
+    // A memory destination goes first: its write can fault, and the restarted instruction needs the
+    // old register. With two registers the destination goes last (XADD r, r leaves the sum).
+    if (in->dst.kind == OPK_MEM) { op_wr(h, &in->dst, r); op_wr(h, &in->src, d); }
+    else                         { op_wr(h, &in->src, d); op_wr(h, &in->dst, r); }
     lazy(h->c, CC_OP_ADD8, size, r, d, s);
 }
 
@@ -410,6 +413,7 @@ static uint32_t do_string(hx_t *h, const jit_hrec_t *rec)
             break;
         }
         case OP_INS:
+            cpu_probe_write(c, dst, (uint32_t)size);      // a fault after the port read would lose the data
             cpu_write_lin(c, dst, io_read(c->io, port, size), size);
             advance(c, R_EDI, am, step);
             break;
@@ -465,9 +469,86 @@ static void do_pusha(cpu_t *c, int osz)
 
 static void do_popa(cpu_t *c, int osz)
 {
-    for (int r = R_EDI; r >= R_EAX; r--) {
-        uint32_t v = cpu_pop(c, osz);
-        if (r != R_ESP) reg_wr(c, r, osz, v);
+    uint32_t v[8], sp = c->gpr[R_ESP];
+    for (int r = R_EDI; r >= R_EAX; r--) {   // read everything before changing a register: a read can fault
+        uint32_t off = sp + (uint32_t)((R_EDI - r) * osz);
+        v[r] = cpu_read_lin(c, c->seg[S_SS].base + (cpu_stack32(c) ? off : (off & 0xFFFFu)), osz);
+    }
+    for (int r = R_EDI; r >= R_EAX; r--)
+        if (r != R_ESP) reg_wr(c, r, osz, v[r]);
+    reg_wr(c, R_ESP, cpu_stack32(c) ? 4 : 2, sp + 8u * (uint32_t)osz);
+}
+
+/* ------------------------------------------------------------------ */
+/* BCD, BOUND, ARPL, segment queries                                   */
+/* ------------------------------------------------------------------ */
+
+static void do_legacy(hx_t *h)
+{
+    cpu_t *c = h->c;
+    const insn_t *in = h->in;
+    uint32_t f = cpu_calc_flags(c), al = c->gpr[R_EAX] & 0xFFu, ah = (c->gpr[R_EAX] >> 8) & 0xFFu;
+    bool cf = f & EFL_CF, af = f & EFL_AF;
+    switch (in->opcode) {
+    case 0x27: case 0x2F: {                            // DAA DAS
+        uint32_t old = al;
+        bool sub = in->opcode == 0x2F, ncf = false;
+        if ((al & 0xF) > 9 || af) {
+            uint32_t t = sub ? al - 6 : al + 6;
+            ncf = cf || (t & 0x100u);
+            al = t & 0xFFu; af = true;
+        } else af = false;
+        if (old > 0x99 || cf) { al = (sub ? al - 0x60 : al + 0x60) & 0xFFu; ncf = true; }
+        reg_wr(c, R_EAX, 1, al);
+        set_flags(c, EFL_ARITH, szp(al, 1) | (ncf ? EFL_CF : 0) | (af ? EFL_AF : 0));   // OF undefined
+        return;
+    }
+    case 0x37: case 0x3F: {                            // AAA AAS
+        bool adj = (al & 0xF) > 9 || af;
+        uint32_t ax = c->gpr[R_EAX] & 0xFFFFu;
+        if (adj) ax = in->opcode == 0x37 ? ax + 0x106 : ax - 0x106;
+        reg_wr(c, R_EAX, 2, ax & 0xFF0Fu);
+        set_flags(c, EFL_CF | EFL_AF, adj ? EFL_CF | EFL_AF : 0);
+        return;
+    }
+    case 0xD4: {                                       // AAM
+        uint32_t b = in->imm & 0xFFu;
+        if (!b) cpu_fault(c, EXC_DE, 0);
+        reg_wr(c, R_EAX, 2, (al / b) << 8 | al % b);
+        set_flags(c, EFL_ARITH, szp(al % b, 1));
+        return;
+    }
+    case 0xD5:                                         // AAD
+        al = (al + ah * (in->imm & 0xFFu)) & 0xFFu;
+        reg_wr(c, R_EAX, 2, al);
+        set_flags(c, EFL_ARITH, szp(al, 1));
+        return;
+    case 0xD6: reg_wr(c, R_EAX, 1, cf ? 0xFFu : 0); return;   // SALC
+    case 0x62: {                                       // BOUND
+        int size = in->opsize;
+        int32_t v = (int32_t)sext(reg_rd(c, in->dst.reg, size), size);
+        int32_t lo = (int32_t)sext(cpu_read_lin(c, h->lin, size), size);
+        int32_t hi = (int32_t)sext(cpu_read_lin(c, h->lin + (uint32_t)size, size), size);
+        if (v < lo || v > hi) cpu_fault(c, EXC_BR, 0);
+        return;
+    }
+    case 0x63: {                                       // ARPL
+        need_pmode(c);
+        uint32_t d = op_rd(h, &in->dst), s = op_rd(h, &in->src);
+        bool up = (d & 3u) < (s & 3u);
+        if (up) op_wr(h, &in->dst, (d & ~3u) | (s & 3u));
+        set_flags(c, EFL_ZF, up ? EFL_ZF : 0);
+        return;
+    }
+    default: {                                         // LAR LSL (0F 02, 0F 03), VERR VERW (0F 00 /4 /5)
+        need_pmode(c);
+        bool query = in->opcode != 0x0F00;
+        uint32_t v = 0;
+        bool ok = cpu_desc_query(c, query ? in->opcode & 0xFF : in->reg, (uint16_t)op_rd(h, query ? &in->src : &in->dst), &v);
+        if (ok && query) reg_wr(c, in->dst.reg, in->opsize, v);
+        set_flags(c, EFL_ZF, ok ? EFL_ZF : 0);
+        return;
+    }
     }
 }
 
@@ -490,11 +571,12 @@ bool helper_supports(const insn_t *in, bool *ends)
     case OP_LGDT: case OP_LIDT: case OP_SGDT: case OP_SIDT: case OP_LLDT: case OP_SLDT:
     case OP_LTR: case OP_STR: case OP_SMSW: case OP_CLTS: case OP_INVD: case OP_WBINVD: case OP_INVLPG:
     case OP_LES: case OP_LDS: case OP_LFS: case OP_LGS:
-    case OP_FPU: case OP_FWAIT:
+    case OP_FPU: case OP_FWAIT: case OP_SIMD: case OP_LEGACY:
         return true;
     case OP_OUT: case OP_OUTS:          // device writes can raise IRQs or request a reset
     case OP_HLT: case OP_POPF: case OP_LMSW: case OP_LSS:
     case OP_JMPF: case OP_CALLF: case OP_RETF: case OP_IRET: case OP_INT: case OP_INT3: case OP_INTO:
+    case OP_SYSENTER: case OP_SYSEXIT:
         *ends = true;
         return true;
     case OP_MOV:
@@ -599,8 +681,14 @@ uint32_t helper_exec(cpu_t *c, const jit_hrec_t *rec)
     }
 
     case OP_CPUID: cpu_cpuid(c); return 0;
-    case OP_FPU:   return fpu_exec(c, in, h.lin);
+    case OP_FPU:
+        if (fpu_exec(c, in, h.lin)) cpu_fault(c, EXC_UD, 0);   // an encoding this FPU does not have
+        return 0;
+    case OP_LEGACY: do_legacy(&h); return 0;
     case OP_FWAIT: fpu_wait(c); return 0;
+    case OP_SIMD:  return simd_exec(c, in, h.lin);
+    case OP_SYSENTER: cpu_sysenter(c); return JIT_EXIT_OK;
+    case OP_SYSEXIT:  cpu_sysexit(c);  return JIT_EXIT_OK;
     case OP_RDTSC: {
         if ((c->cr4 & 4u) && !privileged(c)) cpu_fault(c, EXC_GP, 0);   // CR4.TSD
         uint64_t t = cpu_read_tsc(c);

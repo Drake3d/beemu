@@ -26,6 +26,7 @@ typedef struct {
     uint32_t    ram_mb;          // default 64
     int         n_cpus;          // 1 (default) .. 8. With 2 or more: local APICs, an I/O APIC, and the
                                  // APs waiting for INIT/SIPI (SeaBIOS counts them and builds the MP table)
+    int         cpu_model;       // cpu_model_t: CPU_PENTIUM_III (default) or CPU_PENTIUM_M (core/cpu.h)
     const char *bios_path;       // SeaBIOS image (QEMU's bios.bin)
     const char *vgabios_path;    // SeaVGABIOS for the VGA ROM BAR (vgabios-stdvga.bin); NULL = none
     bool        boot_menu;       // SeaBIOS shows "Press ESC for boot menu"

@@ -562,6 +562,7 @@ machine_t *machine_create(const machine_config_t *cfg, char *err, size_t errlen)
 
     for (int i = 0; i < m->n_cpus; i++) {
         cpu_init(&m->cpus[i], i);
+        m->cpus[i].model = (uint8_t)m->cfg.cpu_model;
         m->cpus[i].mem = m->bus;
         m->cpus[i].io = m->io;
     }

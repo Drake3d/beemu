@@ -18,8 +18,10 @@ void cpu_reset(cpu_t *c)
     int (*ack)(void *) = c->intr_ack;
     void *ack_opaque = c->intr_opaque;
     bool has_apic = c->has_apic;
+    uint8_t model = c->model;
     memset(c, 0, sizeof(*c));
     c->has_apic = has_apic;
+    c->model = model;
     c->cpu_index = idx;
     c->apic_id = apic;
     c->mem = mem;

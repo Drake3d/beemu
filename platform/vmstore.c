@@ -43,6 +43,7 @@ const char *vm_dir(void)
 static const char *dir_or_default(const char *dir) { return dir ? dir : vm_dir(); }
 
 /* ---- format ---- */
+static const char *CPU[] = { "pentium3", "pentium-m" };
 static const char *VIDEO[] = { "vesa", "g400" };
 static const char *SOUND[] = { "es1370", "sb16", "none" };
 static const char *NIC[]   = { "both", "rtl8139", "ne2k", "none" };
@@ -62,6 +63,10 @@ size_t vm_format(const vm_config_t *vm, char *buf, size_t len)
                      vm->name, vm->hda, vm->cdrom, vm->boot_cd ? "cd" : "disk", vm->ram_mb, vm->cpus,
                      VIDEO[vm->video & 1], SOUND[vm->sound >= 0 && vm->sound < 3 ? vm->sound : 0],
                      NIC[vm->nic >= 0 && vm->nic < 4 ? vm->nic : 0], vm->writable ? "yes" : "no");
+    if (n >= 0 && vm->cpu == VM_CPU_PENTIUM_M && (size_t)n < len) {
+        int k = snprintf(buf + n, len - (size_t)n, "cpu = %s\n", CPU[vm->cpu]);
+        n = k < 0 ? -1 : n + k;
+    }
     if (n >= 0 && vm->control_port > 0 && (size_t)n < len) {
         int k = snprintf(buf + n, len - (size_t)n, "control_port = %d\n", vm->control_port);
         n = k < 0 ? -1 : n + k;
@@ -103,6 +108,7 @@ bool vm_parse(const char *text, vm_config_t *out)
         else if (!strcmp(key, "boot")) out->boot_cd = !strcmp(val, "cd");
         else if (!strcmp(key, "ram")) out->ram_mb = atoi(val);
         else if (!strcmp(key, "cpus")) out->cpus = atoi(val);
+        else if (!strcmp(key, "cpu")) out->cpu = lookup(val, CPU, 2, VM_CPU_PENTIUM3);
         else if (!strcmp(key, "video")) out->video = lookup(val, VIDEO, 2, VM_VIDEO_VESA);
         else if (!strcmp(key, "sound")) out->sound = lookup(val, SOUND, 3, VM_SOUND_ES1370);
         else if (!strcmp(key, "nic")) out->nic = lookup(val, NIC, 4, VM_NIC_BOTH);

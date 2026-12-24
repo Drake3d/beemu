@@ -106,6 +106,51 @@ start:
     call ALIAS + smc_fn
     CHECK eax, 2
 
+    ; ---- read-modify-write instructions restart cleanly when their write faults ----
+%macro PROTECT 0                        ; page 0x301000: present, read-only, not cached
+    mov dword [PT0 + 0x301 * 4], 0x301005
+    invlpg [0x301000]
+%endmacro
+    mov dword [fix_or], 2
+    mov dword [0x301010], 5
+    PROTECT
+    mov eax, 3
+    lock xadd [0x301010], eax
+    CHECK eax, 5
+    CHECK dword [0x301010], 8
+    PROTECT
+    mov ebx, 100
+    xchg [0x301010], ebx
+    CHECK ebx, 8
+    CHECK dword [0x301010], 100
+    PROTECT
+    mov eax, 100
+    mov ecx, 7
+    lock cmpxchg [0x301010], ecx
+    CHECK dword [0x301010], 7
+    PROTECT
+    mov esi, esp
+    push dword 0x55
+    pop dword [0x301010]
+    CHECK esp, esi
+    CHECK dword [0x301010], 0x55
+    ; POPA across a page that has to be brought in
+    mov dword [0x300FFC], 0x11          ; EDI
+    mov dword [0x301000], 0x22          ; ESI
+    mov dword [0x301018], 0x33          ; EAX
+    mov dword [PT0 + 0x301 * 4], 0x301000
+    invlpg [0x301000]
+    mov dword [fix_or], 3
+    mov esp, 0x300FFC
+    popad
+    mov ebx, esp
+    mov esp, 0x90000
+    CHECK ebx, 0x30101C
+    CHECK edi, 0x11
+    CHECK esi, 0x22
+    CHECK eax, 0x33
+    mov dword [pf_count], 2
+
     ; ---- instruction fetch from a missing page ----
     mov dword [fix_or], 0
     mov dword [fix_set], fetch_page + 7

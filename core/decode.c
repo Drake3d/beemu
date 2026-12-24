@@ -1,4 +1,5 @@
 #include "decode.h"
+#include "simd.h"
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -160,12 +161,13 @@ static void decode_0f(cur_t *c, insn_t *i)
         case 1: i->op = OP_STR;  break;
         case 2: i->op = OP_LLDT; break;
         case 3: i->op = OP_LTR;  break;
-        default: i->op = OP_UNSUPPORTED; break;   // VERR / VERW
+        case 4: case 5: i->op = OP_LEGACY; break;   // VERR / VERW
+        default: i->op = OP_INVALID; break;
         }
         return;
     case 0x01:   // group 7
         decode_modrm(c, i);
-        if (i->mod == 3 && i->reg != 4 && i->reg != 6) { i->op = OP_UNSUPPORTED; return; }
+        if (i->mod == 3 && i->reg != 4 && i->reg != 6) { i->op = OP_INVALID; return; }   // VMX, MONITOR, XGETBV...
         set_E(i, &i->dst, (i->reg == 4 || i->reg == 6) ? 2 : 0);
         switch (i->reg) {
         case 0: i->op = OP_SGDT;   break;
@@ -179,7 +181,7 @@ static void decode_0f(cur_t *c, insn_t *i)
         }
         return;
     case 0x02: case 0x03:   // LAR / LSL
-        decode_modrm(c, i); i->op = OP_UNSUPPORTED; return;
+        form_E_G(c, i, osz, true); i->src.size = 2; i->op = OP_LEGACY; return;
     case 0x06: i->op = OP_CLTS;   return;
     case 0x08: i->op = OP_INVD;   return;
     case 0x09: i->op = OP_WBINVD; return;
@@ -195,8 +197,9 @@ static void decode_0f(cur_t *c, insn_t *i)
     case 0x31: i->op = OP_RDTSC; return;
     case 0x32: i->op = OP_RDMSR; return;
     case 0x33: i->op = OP_RDPMC; return;
-    case 0x34: case 0x35: i->op = OP_UNSUPPORTED; return;   // SYSENTER / SYSEXIT
-    case 0x77: i->op = OP_UNSUPPORTED; return;               // EMMS
+    case 0x34: i->op = OP_SYSENTER; return;
+    case 0x35: i->op = OP_SYSEXIT;  return;
+    case 0x77: i->op = OP_SIMD; i->mod = 3; return;           // EMMS
 
     case 0xA0: i->op = OP_PUSH; set_op(&i->src, OPK_SEG, S_FS, 2); return;
     case 0xA1: i->op = OP_POP;  set_op(&i->dst, OPK_SEG, S_FS, 2); return;
@@ -268,19 +271,12 @@ static void decode_0f(cur_t *c, insn_t *i)
     default: break;
     }
 
-    // MMX / SSE / misc: valid encodings we don't execute. Consume modrm (+ imm8)
-    // so the length is right and decoding stays in sync.
-    bool modrm = (op >= 0x10 && op <= 0x18) || (op >= 0x28 && op <= 0x2F) ||
-                 (op >= 0x50 && op <= 0x76) || (op >= 0x78 && op <= 0x7F) ||
-                 op == 0xAE || (op >= 0xC2 && op <= 0xC6) || (op >= 0xD0 && op <= 0xFE);
-    bool imm8  = (op >= 0x70 && op <= 0x73) || op == 0xC2 || op == 0xC4 || op == 0xC5 || op == 0xC6;
-    if (modrm) {
-        decode_modrm(c, i);
-        if (imm8) (void)rd8(c);
-        i->op = OP_UNSUPPORTED;
-    } else {
-        i->op = OP_INVALID;
-    }
+    // MMX / SSE / SSE2: like x87, one operation that interprets opcode, prefix and modrm itself.
+    if (!simd_opcode(op)) { i->op = OP_INVALID; return; }
+    decode_modrm(c, i);
+    if (i->mod != 3) set_op(&i->dst, OPK_MEM, 0, 0);
+    if ((op >= 0x70 && op <= 0x73) || op == 0xC2 || op == 0xC4 || op == 0xC5 || op == 0xC6) i->imm = rd8(c);
+    i->op = OP_SIMD;
 }
 
 /* ------------------------------------------------------------------ */
@@ -304,7 +300,7 @@ int decode_insn(const uint8_t *buf, size_t avail, bool code32, insn_t *out)
         uint8_t b = rd8(&c);
         if (c.err) goto fail;
         switch (b) {
-        case 0x66: osz ^= 6; break;     // 2 <-> 4
+        case 0x66: if (!i->opsz66) osz ^= 6; i->opsz66 = true; break;     // 2 <-> 4
         case 0x67: asz ^= 6; break;
         case 0xF0: i->lock = true; break;
         case 0xF2: i->rep = 2; break;
@@ -355,7 +351,7 @@ int decode_insn(const uint8_t *buf, size_t avail, bool code32, insn_t *out)
             if ((op & 7) == 6) { i->op = OP_PUSH; set_op(&i->src, OPK_SEG, (op >> 3) & 3, 2); }
             else               { i->op = OP_POP;  set_op(&i->dst, OPK_SEG, (op >> 3) & 3, 2); }
         } else {
-            i->op = OP_UNSUPPORTED;   // DAA DAS AAA AAS
+            i->op = OP_LEGACY;        // DAA DAS AAA AAS
         }
         goto done;
     }
@@ -367,8 +363,10 @@ int decode_insn(const uint8_t *buf, size_t avail, bool code32, insn_t *out)
     case 0x58 ... 0x5F: i->op = OP_POP;  set_op(&i->dst, OPK_REG, op & 7, osz); break;
     case 0x60: i->op = OP_PUSHA; break;
     case 0x61: i->op = OP_POPA;  break;
-    case 0x62: case 0x63:   // BOUND, ARPL
-        decode_modrm(&c, i); i->op = OP_UNSUPPORTED; break;
+    case 0x62:              // BOUND
+        form_E_G(&c, i, osz, true); i->op = i->mod == 3 ? OP_INVALID : OP_LEGACY; break;
+    case 0x63:              // ARPL
+        form_E_G(&c, i, 2, false); i->op = OP_LEGACY; break;
     case 0x68:
         i->op = OP_PUSH; set_op(&i->src, OPK_IMM, 0, osz);
         i->imm = rd_imm(&c, osz, false); break;
@@ -519,8 +517,8 @@ int decode_insn(const uint8_t *buf, size_t avail, bool code32, insn_t *out)
     case 0xCE: i->op = OP_INTO; break;
     case 0xCF: i->op = OP_IRET; break;
 
-    case 0xD4: case 0xD5: i->op = OP_UNSUPPORTED; (void)rd8(&c); break;   // AAM AAD
-    case 0xD6: i->op = OP_UNSUPPORTED; break;                              // SALC
+    case 0xD4: case 0xD5: i->op = OP_LEGACY; i->imm = rd8(&c); break;   // AAM AAD
+    case 0xD6: i->op = OP_LEGACY; break;                              // SALC
     case 0xD7: i->op = OP_XLAT; break;
     case 0xD8 ... 0xDF:   // x87 escape
         decode_modrm(&c, i); i->op = OP_FPU;

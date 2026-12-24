@@ -4,8 +4,10 @@
 // The translator fetches up to 15 bytes through the MMU and hands them here.
 //
 // x87 escapes (D8-DF) decode to OP_FPU with opcode, mod/reg/rm and the memory
-// operand (dst, size 0) filled in; the helper interprets them. Other valid but
-// unemulated opcodes (MMX/SSE, BCD...) decode to OP_UNSUPPORTED with the
+// operand (dst, size 0) filled in; the helper interprets them. MMX/SSE/SSE2 decode
+// to OP_SIMD the same way (imm = the imm8; see simd.h). The rare
+// BCD, BOUND, ARPL, LAR, LSL, VERR and VERW are OP_LEGACY (told apart by opcode).
+// A valid but unemulated opcode would decode to OP_UNSUPPORTED with the
 // correct length, so the decoder never loses sync on them.
 #ifndef DECODE_H
 #define DECODE_H
@@ -35,7 +37,7 @@
     X(SGDT) X(SIDT) X(LGDT) X(LIDT) X(SMSW) X(LMSW) X(INVLPG) \
     X(SLDT) X(STR) X(LLDT) X(LTR) \
     X(CLTS) X(INVD) X(WBINVD) X(WRMSR) X(RDTSC) X(RDMSR) X(RDPMC) X(CPUID) \
-    X(FPU) X(FWAIT)
+    X(FPU) X(FWAIT) X(SIMD) X(LEGACY) X(SYSENTER) X(SYSEXIT)
 
 typedef enum {
 #define X(n) OP_##n,
@@ -76,6 +78,7 @@ typedef struct {
     uint8_t  len;          // total length in bytes
     uint8_t  opsize;       // effective operation size: 1, 2 or 4
     uint8_t  addrsize;     // 2 or 4
+    bool     opsz66;       // a 66 prefix was present (mandatory prefix of SSE2 forms)
     int8_t   seg_override; // -1 if none, else S_ES..S_GS
     bool     lock;
     uint8_t  rep;          // 0 = none, 1 = REP/REPE (F3), 2 = REPNE (F2)
